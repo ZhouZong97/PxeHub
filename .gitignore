@@ -1,0 +1,9 @@
+.env
+generator/data/
+storage/
+pxe/mok/*.key
+__pycache__/
+*.pyc
+*.bak
+generator/web/node_modules/
+generator/app/platform_web/

@@ -1,0 +1,71 @@
+name: ppp
+services:
+  generator:
+    build: ./generator
+    restart: unless-stopped
+    cap_add:
+      - SYS_ADMIN
+    security_opt:
+      - apparmor:unconfined
+    environment:
+      GENERATOR_DATA_DIR: /data
+      PXE_PUBLIC_URL: ${PXE_PUBLIC_URL:-http://192.168.1.10:8090}
+      PXE_FILES_URL: ${PXE_FILES_URL:-http://192.168.1.10:8000}
+      PXE_INTERFACE: ${PXE_INTERFACE:-}
+      PXE_SUBNET: ${PXE_SUBNET:-}
+      PXE_SMB_HOST: ${PXE_SMB_HOST:-}
+      PXE_SMB_USER: ${PXE_SMB_USER:-pxe}
+      PXE_SMB_PASSWORD: ${PXE_SMB_PASSWORD:?请在 .env 中配置 PXE_SMB_PASSWORD}
+    ports:
+      - "${GENERATOR_PORT:-8090}:8090"
+    volumes:
+      - ./generator/data:/data
+      - ./storage:/data/platform/pools:rshared
+      - /:/host-root:rslave
+      - /sys/class/net/${PXE_INTERFACE:-lo}:/host-net:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/healthz', timeout=3).read()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+  files:
+    image: nginx:1.27.5-alpine
+    restart: unless-stopped
+    ports:
+      - "${PXE_FILES_PORT:-8000}:80"
+    volumes:
+      - ./generator/data/platform:/srv/data/platform:ro
+      - ./storage:/srv/data/platform/pools:ro,rslave
+      - ./pxe/boot:/srv/boot:ro
+      - ./pxe/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+  proxydhcp:
+    build: ./pxe
+    restart: unless-stopped
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    environment:
+      PXE_INTERFACE: ${PXE_INTERFACE:-}
+      PXE_PUBLIC_URL: ${PXE_PUBLIC_URL:-http://192.168.1.10:8090}
+      PXE_FILES_URL: ${PXE_FILES_URL:-http://192.168.1.10:8000}
+      PXE_SUBNET: ${PXE_SUBNET:-}
+    volumes:
+      - ./pxe/boot:/srv/tftp:ro
+      - ./generator/data/platform:/control
+  smb:
+    build: ./smb
+    restart: unless-stopped
+    environment:
+      PXE_SMB_USER: ${PXE_SMB_USER:-pxe}
+      PXE_SMB_PASSWORD: ${PXE_SMB_PASSWORD:?请在 .env 中配置 PXE_SMB_PASSWORD}
+    ports:
+      - "${PXE_SMB_PORT:-445}:445"
+    volumes:
+      - ./generator/data/platform:/srv/platform:ro
+      - ./storage:/srv/platform/pools:ro,rslave

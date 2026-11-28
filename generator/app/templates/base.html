@@ -1,0 +1,9 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PPP 网络部署平台</title><link rel="stylesheet" href="/static/app.css"></head><body>
+<div class="shell">{% if authenticated %}<aside class="sidebar"><a class="brand" href="/platform"><span class="brand-mark">◇</span><span>PPP 网络部署平台</span></a><a class="nav-link" href="/platform#overview">概览</a><a class="nav-link" href="/platform#images">镜像管理</a><a class="nav-link" href="/platform#profiles">启动配置</a><a class="nav-link" href="/platform#events">启动记录</a><div class="nav-divider"></div><a class="nav-link" href="/">自动安装方案</a><a class="nav-link" href="/plans/new">新建方案</a><a class="nav-link" href="/password">账户设置</a><form method="post" action="/logout" class="sidebar-logout"><input type="hidden" name="csrf" value="{{csrf or ''}}"><button type="submit">退出登录</button></form></aside>{% endif %}
+<main class="main"><div class="page"><div class="page-nav">{% block nav %}{% endblock %}</div>{% block body %}{% endblock %}</div></main></div>
+{% if authenticated %}<script>
+(()=>{const limit=3600000, refresh=300000;let last=Date.now(),lastTouch=Date.now(),pending=false;
+async function check(){if(Date.now()-last>=limit){location.replace('/login');return}if(last>lastTouch&&Date.now()-lastTouch>=refresh&&!pending){pending=true;try{const r=await fetch('/session/touch',{credentials:'same-origin',cache:'no-store'});if(!r.ok){location.replace('/login');return}lastTouch=Date.now()}catch(e){location.replace('/login');return}finally{pending=false}}}
+for(const event of ['pointerdown','keydown','scroll'])addEventListener(event,()=>{last=Date.now();check()},{passive:true});
+addEventListener('visibilitychange',()=>{if(!document.hidden)check()});setInterval(check,30000);
+})();</script>{% endif %}</body></html>

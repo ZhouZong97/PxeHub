@@ -1,0 +1,479 @@
+:root {
+  font-family: Inter, -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  --glass-bg: rgba(255, 255, 255, 0.68);
+  --glass-bg-strong: rgba(255, 255, 255, 0.78);
+  --glass-border: rgba(255, 255, 255, 0.62);
+  --glass-inner: rgba(255, 255, 255, 0.72);
+  --glass-shadow: 0 10px 34px rgba(15, 23, 42, 0.07), 0 1px 2px rgba(15, 23, 42, 0.04);
+  --glass-code-bg: rgba(241, 245, 249, 0.72);
+  --canvas-bg: radial-gradient(circle at 12% 14%, rgba(96, 165, 250, 0.22) 0%, transparent 42%),
+               radial-gradient(circle at 86% 18%, rgba(167, 139, 250, 0.18) 0%, transparent 40%),
+               radial-gradient(circle at 72% 86%, rgba(56, 189, 248, 0.16) 0%, transparent 44%),
+               linear-gradient(135deg, #eef2ff 0%, #f4f7fb 52%, #e8f1fb 100%);
+}
+
+body[arco-theme="dark"] {
+  --glass-bg: rgba(24, 28, 40, 0.60);
+  --glass-bg-strong: rgba(20, 24, 35, 0.74);
+  --glass-border: rgba(255, 255, 255, 0.12);
+  --glass-inner: rgba(255, 255, 255, 0.08);
+  --glass-shadow: 0 14px 40px rgba(0, 0, 0, 0.45), 0 1px 2px rgba(0, 0, 0, 0.35);
+  --glass-code-bg: rgba(15, 20, 30, 0.65);
+  --canvas-bg: radial-gradient(circle at 14% 12%, rgba(37, 99, 235, 0.26) 0%, transparent 42%),
+               radial-gradient(circle at 84% 18%, rgba(124, 58, 237, 0.22) 0%, transparent 42%),
+               radial-gradient(circle at 74% 88%, rgba(14, 165, 233, 0.18) 0%, transparent 46%),
+               linear-gradient(135deg, #0b0f1a 0%, #101625 55%, #0d1322 100%);
+  color-scheme: dark;
+}
+
+html,
+body {
+  margin: 0;
+  min-height: 100vh;
+  color: var(--color-text-1);
+  background: var(--canvas-bg);
+  background-attachment: fixed;
+  transition: background 0.25s ease, color 0.2s ease;
+}
+
+#app {
+  min-height: 100vh;
+}
+
+.app-shell,
+.app-shell .arco-layout-content {
+  min-height: 100vh;
+  background: transparent !important;
+}
+
+.app-shell .app-sidebar {
+  background: var(--glass-bg-strong) !important;
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  color: var(--color-text-1);
+  border-right: 1px solid var(--glass-border);
+  box-shadow: inset -1px 0 0 var(--glass-inner), 6px 0 24px rgba(0, 0, 0, 0.06);
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  align-self: flex-start;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+}
+
+.app-sidebar .arco-layout-sider-children {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  padding: 16px 10px 12px;
+  box-sizing: border-box;
+}
+
+.app-sidebar .brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px 18px;
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--color-text-1);
+  border-bottom: 1px solid var(--glass-border);
+  margin-bottom: 10px;
+}
+
+.brand-mark {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
+  background: linear-gradient(135deg, rgb(var(--primary-5)), rgb(var(--primary-6)));
+  box-shadow: 0 4px 12px rgba(var(--primary-6), 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.4);
+  color: #fff;
+  font-size: 16px;
+  flex: none;
+}
+
+.sidebar-menu,
+.sidebar-menu.arco-menu-light,
+.sidebar-menu .arco-menu-inner,
+.sidebar-menu .arco-menu-item,
+.sidebar-menu .arco-menu-inline-header {
+  background: transparent !important;
+}
+
+.sidebar-menu .arco-menu-item,
+.sidebar-menu .arco-menu-inline-header {
+  border-radius: 8px;
+  margin-bottom: 2px;
+  transition: background-color 0.18s ease, color 0.18s ease;
+}
+
+.sidebar-menu .arco-menu-item:hover,
+.sidebar-menu .arco-menu-inline-header:hover {
+  background: rgba(var(--primary-6), 0.10) !important;
+}
+
+.sidebar-menu .arco-menu-selected {
+  background: rgba(var(--primary-6), 0.16) !important;
+  color: rgb(var(--primary-6)) !important;
+  font-weight: 600;
+}
+
+.sidebar-footer {
+  border-top: 1px solid var(--glass-border);
+  padding-top: 8px;
+  margin-top: 8px;
+}
+
+.side-logout {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  color: var(--color-text-2);
+  text-align: left;
+  cursor: pointer;
+  padding: 9px 14px;
+  border-radius: 8px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.side-logout:hover {
+  color: rgb(var(--danger-6));
+  background: rgba(var(--danger-6), 0.12);
+}
+
+.main-content {
+  padding: 24px 32px 44px;
+  max-width: 1480px;
+  margin: 0 auto;
+}
+
+.page-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  margin-bottom: 22px;
+  padding: 16px 22px;
+  border-radius: 14px;
+  background: var(--glass-bg);
+  backdrop-filter: blur(22px) saturate(180%);
+  -webkit-backdrop-filter: blur(22px) saturate(180%);
+  border: 1px solid var(--glass-border);
+  box-shadow: inset 0 1px 0 var(--glass-inner), var(--glass-shadow);
+}
+
+.page-title {
+  font-size: 22px;
+  font-weight: 700;
+  color: var(--color-text-1);
+  margin: 0 0 4px;
+}
+
+.subtle {
+  font-size: 13px;
+  color: var(--color-text-3);
+}
+
+.stat-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+  margin-bottom: 20px;
+}
+
+.stat,
+.panel {
+  background: var(--glass-bg);
+  backdrop-filter: blur(22px) saturate(180%);
+  -webkit-backdrop-filter: blur(22px) saturate(180%);
+  border: 1px solid var(--glass-border);
+  border-radius: 14px;
+  box-shadow: inset 0 1px 0 var(--glass-inner), var(--glass-shadow);
+}
+
+.stat {
+  padding: 20px 22px;
+  color: var(--color-text-2);
+  font-size: 14px;
+  transition: transform 0.2s ease, box-shadow 0.2s ease;
+}
+
+.stat:hover {
+  transform: translateY(-2px);
+}
+
+.stat strong {
+  font-size: 28px;
+  color: var(--color-text-1);
+  display: block;
+  margin-top: 6px;
+}
+
+.panel {
+  padding: 22px;
+  margin: 0 0 20px;
+}
+
+.panel h2 {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--color-text-1);
+  margin: 0 0 16px;
+}
+
+.panel h3 {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--color-text-1);
+  margin: 18px 0 10px;
+}
+
+/* Make Arco tables, collapse & descriptions blend seamlessly into Liquid Glass panels */
+.panel .arco-table-container,
+.panel .arco-table-tr,
+.panel .arco-table-td,
+.panel .arco-table-th,
+.panel .arco-collapse,
+.panel .arco-collapse-item,
+.panel .arco-collapse-item-header,
+.panel .arco-collapse-item-content,
+.panel .arco-descriptions-body,
+.panel .arco-descriptions-item-label-block,
+.panel .arco-descriptions-item-value-block {
+  background-color: transparent !important;
+}
+
+.panel .arco-table-th {
+  background-color: rgba(var(--primary-6), 0.05) !important;
+  white-space: nowrap;
+}
+
+.panel .arco-table-td {
+  vertical-align: middle;
+}
+
+.cell-nowrap {
+  white-space: nowrap;
+}
+
+.cell-expand-wrap {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+
+.cell-expand-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  min-width: 0;
+}
+
+.cell-expand-wrap.is-expanded .cell-expand-text {
+  white-space: normal;
+  word-break: break-all;
+  overflow: visible;
+}
+
+.cell-expand-btn {
+  flex: none;
+  font-size: 12px;
+  color: rgb(var(--primary-6));
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.cell-expand-btn:hover {
+  text-decoration: underline;
+}
+
+.arco-drawer,
+.arco-modal {
+  background: var(--glass-bg-strong) !important;
+  backdrop-filter: blur(26px) saturate(185%);
+  -webkit-backdrop-filter: blur(26px) saturate(185%);
+  border: 1px solid var(--glass-border);
+}
+
+.inline-form {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.inline-form > * {
+  min-width: 160px;
+}
+
+.file-input {
+  color: var(--color-text-1);
+  background: var(--glass-code-bg);
+  border: 1px solid var(--glass-border);
+  border-radius: 6px;
+  padding: 5px 10px;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.hint {
+  font-size: 13px;
+  color: var(--color-text-3);
+  line-height: 1.75;
+  margin: 12px 0 0;
+}
+
+.hint code,
+.doc-body code {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 12px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--glass-code-bg);
+  color: var(--color-text-1);
+  border: 1px solid var(--glass-border);
+}
+
+.code {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--glass-code-bg);
+  color: var(--color-text-1);
+  border: 1px solid var(--glass-border);
+  padding: 14px 16px;
+  border-radius: 10px;
+  margin: 12px 0 0;
+}
+
+.resource-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 16px;
+  margin-bottom: 20px;
+}
+
+.resource-grid .panel {
+  margin: 0;
+}
+
+.resource strong {
+  display: block;
+  font-size: 26px;
+  color: var(--color-text-1);
+  margin: 8px 0;
+}
+
+.resource .hint {
+  margin: 8px 0 0;
+}
+
+.pxe-switch-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--color-text-1);
+}
+
+.pxe-switch-row .arco-switch {
+  flex: none;
+  min-width: 44px;
+  width: 44px;
+}
+
+.section-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.section-bar h2 {
+  margin: 0;
+}
+
+.plan-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 24px;
+}
+
+.plan-grid .arco-form-item {
+  display: block;
+  margin-bottom: 16px;
+}
+
+.plan-grid .arco-form-item-label-col {
+  display: block;
+  width: 100%;
+  padding-bottom: 6px;
+}
+
+.plan-grid .arco-form-item-wrapper-col {
+  display: block;
+  width: 100%;
+}
+
+.plan-grid .arco-input-wrapper,
+.plan-grid .arco-select,
+.plan-grid .arco-textarea-wrapper,
+.plan-grid .arco-input-number {
+  width: 100%;
+}
+
+.doc-body {
+  color: var(--color-text-2);
+  font-size: 14px;
+  line-height: 1.8;
+}
+
+.doc-body ul,
+.doc-body ol {
+  margin: 8px 0 14px;
+  padding-left: 22px;
+}
+
+.doc-body li {
+  margin: 4px 0;
+}
+
+@media (max-width: 1150px) {
+  .resource-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 800px) {
+  .stat-grid {
+    grid-template-columns: 1fr;
+  }
+  .main-content {
+    padding: 16px;
+  }
+  .plan-grid {
+    grid-template-columns: 1fr;
+  }
+  .app-shell .arco-layout-sider {
+    display: none;
+  }
+}
+
+@media (max-width: 650px) {
+  .resource-grid {
+    grid-template-columns: 1fr;
+  }
+}
