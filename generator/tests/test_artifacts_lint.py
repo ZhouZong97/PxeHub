@@ -66,11 +66,11 @@ class ArtifactComplianceTests(unittest.TestCase):
 
     def test_version_and_healthz(self):
         self.assertEqual(version.APP_NAME, "PxeHub")
-        self.assertEqual(version.APP_VERSION, "0.0.1")
+        self.assertEqual(version.APP_VERSION, "0.0.2")
         h = main.health()
         self.assertEqual(h["status"], "ok")
         self.assertEqual(h["app"], "PxeHub")
-        self.assertEqual(h["version"], "0.0.1")
+        self.assertEqual(h["version"], "0.0.2")
 
     def test_unattend_xml_compliance_matrix(self):
         combos = [

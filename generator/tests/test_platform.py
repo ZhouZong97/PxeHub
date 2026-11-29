@@ -22,7 +22,8 @@ class BootScriptTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.old = (store.DATA, store.DB, store.KEY, store.INITIAL,
-                    platform.DATA, platform.IMAGES, platform.LINUX, platform.WINPE, platform.DRIVERS, platform.TFTP_WIN)
+                    platform.DATA, platform.IMAGES, platform.LINUX, platform.WINPE, platform.DRIVERS,
+                    platform.DRIVER_CACHE, platform.ACCESS_DIR, platform.POOLS, platform.WIM_SHARE)
         store.DATA = self.root
         store.DB = self.root / "db.sqlite3"
         store.KEY = self.root / "secret.key"
@@ -32,11 +33,15 @@ class BootScriptTests(unittest.TestCase):
         platform.LINUX = platform.DATA / "linux"
         platform.WINPE = platform.DATA / "winpe"
         platform.DRIVERS = platform.DATA / "drivers"
-        platform.TFTP_WIN = platform.DATA / "tftp-win"
+        platform.DRIVER_CACHE = platform.DRIVERS / ".cache"
+        platform.ACCESS_DIR = platform.DATA / ".access"
+        platform.POOLS = platform.DATA / "pools"
+        platform.WIM_SHARE = platform.DATA / "wim-share"
         store.init()
         platform.init()
         with store.connect() as db:
-            db.execute("INSERT INTO pxe_auth(id,password_hash) VALUES (1,?)", (store.ph.hash("test-boot-password"),))
+            db.execute("INSERT INTO pxe_auth(id,password_hash,grub_hash) VALUES (1,?,?)",
+                       (store.ph.hash("test-boot-password"), platform._grub_pbkdf2_hash("test-boot-password")))
             db.execute("""INSERT INTO pxe_images(id,name,kind,path,sha256,size,kernel_path,initrd_path,created_at)
                 VALUES (1,'ubuntu-26.04.1-live-server-amd64.iso','ubuntu','images/test.iso','abc',123,
                 'linux/test/vmlinuz','linux/test/initrd',1)""")
@@ -45,7 +50,8 @@ class BootScriptTests(unittest.TestCase):
 
     def tearDown(self):
         (store.DATA, store.DB, store.KEY, store.INITIAL,
-         platform.DATA, platform.IMAGES, platform.LINUX, platform.WINPE, platform.DRIVERS, platform.TFTP_WIN) = self.old
+         platform.DATA, platform.IMAGES, platform.LINUX, platform.WINPE, platform.DRIVERS,
+         platform.DRIVER_CACHE, platform.ACCESS_DIR, platform.POOLS, platform.WIM_SHARE) = self.old
         self.tmp.cleanup()
 
     def test_boot_script_downloads_iso_and_serves_snapshot(self):
@@ -482,7 +488,8 @@ class BootScriptTests(unittest.TestCase):
             self.assertIn("login ||", platform.start_menu(None, mac))
             m = re.search(r"/boot/win/(\d+)/(\d+)/([a-f0-9]{64})/deploy\.cmd", ipxe)
             task_id, win_exp, win_tok = int(m[1]), int(m[2]), m[3]
-            merged = platform.win_deploy_winpe_drivers(task_id, win_exp, win_tok).body
+            merged_resp = platform.win_deploy_winpe_drivers(task_id, win_exp, win_tok)
+            merged = Path(merged_resp.path).read_bytes()
             self.assertTrue(merged.startswith(b"MSWIM\x00\x00\x00"))
             merged_path = self.root / "merged.wim"
             merged_path.write_bytes(merged)
@@ -515,15 +522,17 @@ class BootScriptTests(unittest.TestCase):
         mac = "aa:bb:cc:dd:ee:ff"
         with patch.dict(os.environ, {"PXE_PUBLIC_URL": "http://10.0.0.5:8090", "PXE_FILES_URL": "http://10.0.0.5:8000"}):
             menu = platform.grub_menu(None, mac).body.decode()
-            self.assertIn('menuentry "Boot local hard disk"', menu)
+            self.assertIn('set superusers="admin"', menu)
+            self.assertIn("password_pbkdf2 admin grub.pbkdf2.sha512.10000.", menu)
+            self.assertIn('menuentry "Boot local hard disk" --unrestricted', menu)
             self.assertIn("[Original ISO]", menu)
-            self.assertIn("/boot/grub/aa:bb:cc:dd:ee:ff/ubuntu/1.cfg", menu)
+            self.assertIn("/boot/grub/aa:bb:cc:dd:ee:ff/linux/1.cfg", menu)
             cfg = platform.grub_ubuntu_profile(None, mac, 1).body.decode()
             self.assertIn("linux (http,10.0.0.5:8000)/files/linux/test/vmlinuz", cfg)
             self.assertIn('"ds=nocloud-net;s=http://10.0.0.5:8090/boot/seed/1/', cfg)
             self.assertIn("cloud-config-url=/dev/null", cfg)
 
-    def test_phase6_task_logs_retry_audit_and_log_retention(self):
+    def test_phase6_task_logs_audit_and_log_retention(self):
         import asyncio
         from types import SimpleNamespace
         mac = "aa:bb:cc:dd:ee:99"
@@ -546,11 +555,6 @@ class BootScriptTests(unittest.TestCase):
         self.assertEqual(logs_res["task"]["status"], "failed")
         self.assertEqual(logs_res["task"]["last_error"], "diskpart_error")
         self.assertTrue(any("retry 1" in x["message"] for x in logs_res["logs"]))
-        retry_res = platform.retry_task(req, tid)
-        self.assertEqual(retry_res["retry_count"], 1)
-        self.assertEqual(retry_res["status"], "boot_requested")
-        audit_list = platform.audit_logs(req)
-        self.assertTrue(any(a["action"] == "task_retry" for a in audit_list))
         # Test log retention setting & purging old rows
         old_ts = int(time.time()) - 40 * 86400
         with store.connect() as db:
@@ -588,6 +592,8 @@ class BootScriptTests(unittest.TestCase):
         with self.assertRaises(Exception):
             platform._validate_storage_target("local", "/etc/ppp")
         with self.assertRaises(Exception):
+            platform._validate_storage_target("local", "/opt/ppp/data")
+        with self.assertRaises(Exception):
             platform._validate_storage_target("smb", "http://bad")
         with self.assertRaises(Exception):
             platform._validate_storage_target("nfs", "/no-host")
@@ -601,6 +607,190 @@ class BootScriptTests(unittest.TestCase):
         link = platform.WIM_SHARE / "Win10_Custom.wim"
         self.assertTrue(link.is_symlink())
         self.assertTrue(link.resolve().is_file())
+
+    def test_access_whitelist_and_stale_chunk_cleanup(self):
+        from types import SimpleNamespace
+        token, csrf = store.new_session()
+        req = SimpleNamespace(cookies={"session": token}, headers={"x-csrf-token": csrf},
+                              client=SimpleNamespace(host="10.0.0.2"))
+        res = platform.set_access_whitelist(req, platform.AccessWhitelistInput(cidrs="192.168.1.0/24\n10.10.0.5"), csrf)
+        self.assertEqual(res["cidrs"], ["192.168.1.0/24", "10.10.0.5/32"])
+        nginx_conf = (platform.ACCESS_DIR / "nginx-allow.conf").read_text()
+        smb_conf = (platform.ACCESS_DIR / "smb-allow.conf").read_text()
+        self.assertIn("allow 192.168.1.0/24;", nginx_conf)
+        self.assertIn("deny all;", nginx_conf)
+        self.assertIn("hosts allow = 127.0.0.1 ::1 192.168.1.0/24 10.10.0.5/32", smb_conf)
+        # Stale chunk (>1h) removed, fresh chunk kept
+        old_chunk = platform.IMAGES / ".chunk-aaaaaaaaaaaaaaaaaaaaaaaa.upload.iso"
+        new_chunk = platform.IMAGES / ".chunk-bbbbbbbbbbbbbbbbbbbbbbbb.upload.iso"
+        old_chunk.write_bytes(b"old")
+        new_chunk.write_bytes(b"new")
+        stale_ts = time.time() - 3700
+        os.utime(old_chunk, (stale_ts, stale_ts))
+        removed = platform._cleanup_stale_chunk_uploads(3600)
+        self.assertEqual(removed, 1)
+        self.assertFalse(old_chunk.exists())
+        self.assertTrue(new_chunk.exists())
+
+    def test_external_pool_ubuntu_minimal_profile(self):
+        from types import SimpleNamespace
+        token, csrf = store.new_session()
+        req = SimpleNamespace(cookies={"session": token}, headers={"x-csrf-token": csrf},
+                              client=SimpleNamespace(host="10.0.0.2"))
+        pool_linux = platform.POOLS / "pool-1" / "linux" / "extsha"
+        pool_linux.mkdir(parents=True, exist_ok=True)
+        (pool_linux / "install-sources.yaml").write_text("sources:\n  - id: ubuntu-server-minimal\n")
+        plan = {
+            **main.blank(), "system": "ubuntu", "firmware": "uefi", "disk_mode": "wipe",
+            "disk": "/dev/sda", "hostname": "ext-ub", "username": "admin",
+            "password_hash": "$6$rounds=5000$salt$hash", "ubuntu_version": "24.04",
+            "ubuntu_source": "minimal",
+        }
+        with store.connect() as db:
+            db.execute("""INSERT INTO pxe_images(id,name,kind,path,sha256,size,kernel_path,initrd_path,storage_pool_id,created_at)
+                VALUES (20,'ubuntu-24.04.1-live-server-amd64.iso','ubuntu','pools/pool-1/images/extsha.iso','extsha',123,
+                'pools/pool-1/linux/extsha/vmlinuz','pools/pool-1/linux/extsha/initrd',1,1)""")
+            db.execute("INSERT INTO plans(id,name,data,created_at,updated_at) VALUES (20,'ext',?,1,1)",
+                       (store.seal_plan(plan),))
+            db.execute("INSERT INTO versions(id,plan_id,data,sha256,created_at,filename,output) VALUES (20,20,?,'s',1,'u.yaml',?)",
+                       (store.seal_plan(plan), b"#cloud-config\nautoinstall:\n  version: 1\n"))
+        res = platform.create_profile(req, platform.ProfileInput(name="ExtMin", kind="ubuntu", image_id=20, version_id=20), csrf)
+        self.assertIn("id", res)
+
+    def test_multi_linux_iso_ingest_mok_grub_and_nfs_whitelist(self):
+        import asyncio
+        from types import SimpleNamespace
+        token, csrf = store.new_session()
+        req = SimpleNamespace(cookies={"session": token}, headers={"x-csrf-token": csrf},
+                              client=SimpleNamespace(host="10.0.0.2"))
+
+        # Whitelist also syncs nfs-allow.conf
+        platform.set_access_whitelist(req, platform.AccessWhitelistInput(cidrs="192.168.50.0/24"), csrf)
+        nfs_conf = (platform.ACCESS_DIR / "nfs-allow.conf").read_text()
+        self.assertIn("Clients = 127.0.0.1, ::1, 192.168.50.0/24;", nfs_conf)
+
+        inspect_queue = [
+            ([], {"images/pxeboot/vmlinuz": "images/pxeboot/vmlinuz", "images/pxeboot/initrd.img": "images/pxeboot/initrd.img"}),
+            ([], {"arch/boot/x86_64/vmlinuz-linux": "arch/boot/x86_64/vmlinuz-linux", "arch/boot/x86_64/initramfs-linux.img": "arch/boot/x86_64/initramfs-linux.img"}),
+            ([], {"live/vmlinuz": "live/vmlinuz", "live/initrd.img": "live/initrd.img", "live/filesystem.squashfs": "live/filesystem.squashfs"}),
+            ([], {"install.amd/vmlinuz": "install.amd/vmlinuz", "install.amd/initrd.gz": "install.amd/initrd.gz"}),
+        ]
+        extract_queue = [
+            lambda iso_root: {p: (iso_root / p) for p in ("images/pxeboot/vmlinuz", "images/pxeboot/initrd.img") if not (iso_root / p).parent.mkdir(parents=True, exist_ok=True) and ((iso_root / p).write_bytes(b"c9") or True)},
+            lambda iso_root: {p: (iso_root / p) for p in ("arch/boot/x86_64/vmlinuz-linux", "arch/boot/x86_64/initramfs-linux.img") if not (iso_root / p).parent.mkdir(parents=True, exist_ok=True) and ((iso_root / p).write_bytes(b"ar") or True)},
+            lambda iso_root: {p: (iso_root / p) for p in ("live/vmlinuz", "live/initrd.img", "live/filesystem.squashfs") if not (iso_root / p).parent.mkdir(parents=True, exist_ok=True) and ((iso_root / p).write_bytes(b"uo") or True)},
+        ]
+
+        def fake_inspect(iso):
+            return inspect_queue.pop(0)
+
+        def fake_extract(iso, iso_root, extra=None):
+            iso_root.mkdir(parents=True, exist_ok=True)
+            return extract_queue.pop(0)(iso_root)
+
+        def fake_netboot(kind, codename, target):
+            (target / "vmlinuz").write_bytes(b"netboot-kernel")
+            (target / "initrd").write_bytes(b"netboot-initrd")
+
+        async def chunks_of(tag):
+            yield tag + b"\x00" * (11 * 1024 * 1024)
+
+        sign_calls = []
+        with patch.object(platform, "_inspect_iso_paths", side_effect=fake_inspect), \
+             patch.object(platform, "_extract_full_iso", side_effect=fake_extract), \
+             patch.object(platform, "_detect_debian_kali_codename", return_value=("kali", "kali-rolling")), \
+             patch.object(platform, "_fetch_debian_kali_netboot", side_effect=fake_netboot), \
+             patch.object(platform, "_sign_kernel_mok", side_effect=lambda p: sign_calls.append(p) or True):
+            c_img = asyncio.run(platform._ingest_image("CentOS-Stream-9.iso", chunks_of(b"C9")))
+            a_img = asyncio.run(platform._ingest_image("archlinux-2025.03.iso", chunks_of(b"AR")))
+            u_img = asyncio.run(platform._ingest_image("uniontech-uos-desktop.iso", chunks_of(b"UO")))
+            k_img = asyncio.run(platform._ingest_image("kali-linux-2025.1-installer-amd64.iso", chunks_of(b"KA")))
+
+        self.assertEqual(c_img["kind"], "centos")
+        self.assertEqual(a_img["kind"], "arch")
+        self.assertEqual(u_img["kind"], "uos")
+        self.assertEqual(k_img["kind"], "kali")
+        self.assertEqual(len(sign_calls), 4)
+
+        # Create CentOS 9 Kickstart profile & check GRUB MOK fallback + Kickstart callback injection
+        from app import renderers
+        ks_plan = {
+            **main.blank(), "system": "centos", "firmware": "uefi", "disk_mode": "wipe",
+            "disk": "/dev/sda", "hostname": "c9-host", "username": "ops", "password_hash": "$6$s$h",
+        }
+        _, ks_out, ks_sha = renderers.output(ks_plan)
+        with store.connect() as db:
+            db.execute("INSERT INTO plans(id,name,data,created_at,updated_at) VALUES (30,'c9',?,1,1)", (store.seal_plan(ks_plan),))
+            db.execute("INSERT INTO versions(id,plan_id,data,sha256,created_at,filename,output) VALUES (30,30,?,?,1,'centos-ks.cfg',?)",
+                       (store.seal_plan(ks_plan), ks_sha, store.seal_blob(ks_out)))
+        c_prof = platform.create_profile(req, platform.ProfileInput(name="C9-Auto", kind="centos", image_id=c_img["id"], version_id=30), csrf)
+
+        mac = "aa:bb:cc:dd:ee:11"
+        with patch.dict(os.environ, {"PXE_PUBLIC_URL": "http://10.0.0.5:8090", "PXE_FILES_URL": "http://10.0.0.5:8000"}):
+            gmenu = platform.grub_menu(None, mac).body.decode()
+            self.assertIn("[UOS NFS]", gmenu)
+            self.assertIn("if linux (http,10.0.0.5:8000)/files/", gmenu)
+            self.assertIn("mok-enroll.initrd", gmenu)
+            self.assertIn("nfsroot=10.0.0.5:/export/linux/", gmenu)
+            self.assertIn("nfsopts=nfsvers=3,soft,timeo=100,retrans=3", gmenu)
+            self.assertNotIn(",vers=3", gmenu)
+            self.assertIn("union=overlay", gmenu)
+            self.assertIn("net.ifnames=0 BOOTIF=01-aa-bb-cc-dd-ee-11", gmenu)
+            self.assertIn("interface=auto ip=dhcp ---", gmenu)
+            self.assertIn(f"/boot/grub/{mac}/linux/{c_prof['id']}.cfg", gmenu)
+            gprof = platform.grub_linux_profile(None, mac, c_prof["id"]).body.decode()
+            self.assertIn("inst.ks=http://10.0.0.5:8090/boot/ks/", gprof)
+            self.assertIn("if linux (http,10.0.0.5:8000)/files/", gprof)
+            exp = int(time.time()) + 600
+            tok = platform._boot_ticket(mac, exp)
+            arch_ipxe = platform.image_script(None, a_img["id"], mac, exp, tok)
+            self.assertIn("net.ifnames=0 BOOTIF=01-aa-bb-cc-dd-ee-11", arch_ipxe)
+            kali_ipxe = platform.image_script(None, k_img["id"], mac, exp, tok)
+            self.assertIn("interface=auto ip=dhcp ---", kali_ipxe)
+            uos_ipxe = platform.image_script(None, u_img["id"], mac, exp, tok)
+            self.assertIn("union=overlay", uos_ipxe)
+            ipxe = platform.profile_script(req, c_prof["id"], mac, exp, tok)
+            m = re.search(r"/boot/ks/(\d+)/([^/]+)/(\d+)/([a-f0-9]{64})/ks\.cfg", ipxe)
+            self.assertIsNotNone(m)
+            ks_served = platform.serve_kickstart(int(m[1]), m[2], int(m[3]), m[4]).body.decode()
+            self.assertIn("/boot/report/", ks_served)
+            self.assertIn("url --url=https://mirrors.tuna.tsinghua.edu.cn/centos-stream/9-stream/BaseOS/x86_64/os/", ks_served)
+            # When local repodata exists (DVD/UOS Server ISO), do not inject online mirror url --url=
+            (platform.DATA / c_img["host_path"].replace("/opt/ppp/generator/data/platform/", "") / "repodata").mkdir(parents=True, exist_ok=True)
+            (platform.DATA / c_img["host_path"].replace("/opt/ppp/generator/data/platform/", "") / "repodata" / "repomd.xml").write_text("<repomd/>")
+            ks_local = platform.serve_kickstart(int(m[1]), m[2], int(m[3]), m[4]).body.decode()
+            self.assertNotIn("url --url=", ks_local)
+
+    def test_iso_upload_requires_double_free_space(self):
+        from collections import namedtuple
+        from types import SimpleNamespace
+        Usage = namedtuple("Usage", "total used free")
+        token, csrf = store.new_session()
+        req = SimpleNamespace(cookies={"session": token}, headers={"x-csrf-token": csrf},
+                              client=SimpleNamespace(host="10.0.0.2"))
+        ten_gib = 10 * 1024 ** 3
+        payload = platform.ChunkUploadInit(filename="centos-9.iso", total_size=ten_gib, last_modified=12345)
+
+        # 15 GiB free < 2x (20 GiB) -> must fail before staging chunk metadata
+        with patch("shutil.disk_usage", return_value=Usage(50 * 1024 ** 3, 35 * 1024 ** 3, 15 * 1024 ** 3)):
+            with self.assertRaises(HTTPException) as err:
+                platform.init_chunk_upload(req, payload, csrf)
+            self.assertEqual(err.exception.status_code, 422)
+            self.assertIn("2 倍体积", err.exception.detail)
+        self.assertEqual(list(platform.IMAGES.glob(".chunk-*")), [])
+
+        # 21 GiB free >= 2x -> succeeds
+        with patch("shutil.disk_usage", return_value=Usage(50 * 1024 ** 3, 29 * 1024 ** 3, 21 * 1024 ** 3)):
+            res = platform.init_chunk_upload(req, payload, csrf)
+        self.assertEqual(res["offset"], 0)
+
+        # Resume with 8 GiB already written and 13 GiB remaining free (8 + 13 = 21 >= 20 GiB) -> succeeds
+        part_path = platform.IMAGES / f".chunk-{res['upload_id']}.upload.iso"
+        with part_path.open("wb") as fh:
+            fh.truncate(8 * 1024 ** 3)
+        with patch("shutil.disk_usage", return_value=Usage(50 * 1024 ** 3, 37 * 1024 ** 3, 13 * 1024 ** 3)):
+            resumed = platform.init_chunk_upload(req, payload, csrf)
+        self.assertEqual(resumed["offset"], 8 * 1024 ** 3)
 
 
 if __name__ == "__main__":

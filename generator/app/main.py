@@ -98,12 +98,6 @@ def home(request: Request):
     return RedirectResponse("/platform#plans", 303)
 
 
-@app.get("/drivers", response_class=HTMLResponse)
-def drivers_page(request: Request):
-    require(request)
-    return RedirectResponse("/platform", 303)
-
-
 @app.get("/login", response_class=HTMLResponse)
 def login_page(request: Request):
     return view(request, "login.html", error="", has_initial_password=store.INITIAL.exists())
@@ -134,27 +128,6 @@ def logout(request: Request, csrf: str = Form(...)):
     return response
 
 
-@app.get("/password", response_class=HTMLResponse)
-def password_page(request: Request):
-    require(request)
-    return RedirectResponse("/platform#account", 303)
-
-
-@app.post("/password")
-def password_change(request: Request, old: str = Form(...), new: str = Form(...), csrf: str = Form(...)):
-    require(request, csrf)
-    if not store.verify_password(old):
-        return view(request, "password.html", csrf=csrf, error="原密码错误。")
-    try:
-        store.change_password(new)
-    except ValueError as e:
-        return view(request, "password.html", csrf=csrf, error=str(e))
-    response = RedirectResponse("/login", 303)
-    store.audit("change_password", "admin")
-    response.delete_cookie("session")
-    return response
-
-
 def blank():
     return {"system": "ubuntu", "firmware": "uefi", "disk_mode": "wipe", "hostname": "", "username": "admin",
             "image_index": "1", "disk": "", "mirror": "tsinghua", "mirror_custom": "", "packages": [],
@@ -180,25 +153,9 @@ def blank():
             "ubuntu_ssh_install": True, "ubuntu_ssh_keys": "", "ubuntu_first_boot": ""}
 
 
-@app.get("/plans/new", response_class=HTMLResponse)
-def new_plan(request: Request):
-    require(request)
-    return RedirectResponse("/platform#plan-new", 303)
-
-
-@app.get("/plans/{plan_id}", response_class=HTMLResponse)
-def edit_plan(request: Request, plan_id: int):
-    require(request)
-    with store.connect() as db:
-        row = db.execute("SELECT id FROM plans WHERE id=?", (plan_id,)).fetchone()
-    if not row:
-        raise HTTPException(404)
-    return RedirectResponse(f"/platform#plan-{plan_id}", 303)
-
-
 def parse_form(form, previous=None):
     p = dict(previous or blank())
-    for key in ("system", "firmware", "disk_mode", "hostname", "username", "image_index", "disk", "mirror",
+    for key in ("system", "firmware", "hostname", "username", "image_index", "disk", "mirror",
                 "mirror_custom", "locale", "keyboard", "iso_name", "notes", "storage_layout", "efi_mb",
                 "msr_mb", "recovery_mb", "system_mb", "windows_gb", "root_gb", "home_gb", "swap_gb", "windows_locale",
                 "windows_keyboard", "windows_image_mode", "windows_image_name", "windows_product_key_preset", "windows_edition", "windows_full_name", "windows_org",
@@ -210,6 +167,7 @@ def parse_form(form, previous=None):
                 "ubuntu_network_mode", "ubuntu_network_interface", "ubuntu_static_address",
                 "ubuntu_gateway", "ubuntu_dns", "ubuntu_ssh_keys", "ubuntu_first_boot"):
         p[key] = str(form.get(key, "")).strip()
+    p["disk_mode"] = "wipe"
     for key in ("windows_hide_online", "windows_hide_wifi", "windows_auto_logon", "windows_disable_ipv6"):
         p[key] = form.get(key) == "on"
     p["join_domain"] = form.get("join_domain") == "on"
@@ -221,7 +179,7 @@ def parse_form(form, previous=None):
     p["windows_driver_ids"] = [int(x) for x in raw_drv_ids if str(x).isdigit() and int(x) >= 1]
     if p["system"] == "windows_server":
         p["windows_remove_apps"] = []
-    if p["system"] != "ubuntu":
+    if p["system"] in renderers.WINDOWS_SYSTEMS:
         if previous is None and p["username"] == "admin":
             p["username"] = "administrator"
         mode = p["computer_name_mode"]
@@ -242,11 +200,11 @@ def parse_form(form, previous=None):
         product_key = str(form.get("windows_product_key", "")).strip()
         if product_key:
             p["windows_product_key"] = product_key
-    if p["system"] == "ubuntu":
+    if p["system"] in renderers.LINUX_SYSTEMS:
         p["efi_mb"] = str(form.get("ubuntu_efi_mb", p["efi_mb"])).strip()
     p["iso_name"] = p["iso_name"][:255]
     p["notes"] = p["notes"][:2000]
-    p["timezone"] = str(form.get("windows_timezone" if p["system"] != "ubuntu" else "ubuntu_timezone", "")).strip()
+    p["timezone"] = str(form.get("windows_timezone" if p["system"] in renderers.WINDOWS_SYSTEMS else "ubuntu_timezone", "")).strip()
     preset = [x for x in form.getlist("packages") if x in renderers.COMMON_PACKAGES]
     extra = [x.strip() for x in str(form.get("packages_custom", "")).replace("\n", ",").split(",") if x.strip()]
     p["packages"] = list(dict.fromkeys(preset + extra))
@@ -254,9 +212,9 @@ def parse_form(form, previous=None):
         p["ubuntu_ssh_install"] = True
         p["packages"].remove("openssh-server")
     secret = str(form.get("install_password", ""))
-    if p["system"] == "ubuntu" and secret:
+    if p["system"] in renderers.LINUX_SYSTEMS and secret:
         p["password_hash"] = sha512_crypt.hash(secret)
-    elif p["system"] != "ubuntu" and secret:
+    elif p["system"] in renderers.WINDOWS_SYSTEMS and secret:
         p["windows_password"] = secret
     return p
 
@@ -328,7 +286,7 @@ async def api_save_plan(request: Request):
     errors = renderers.validate(p)
     if p.get("windows_product_key_preset") not in ("none", "custom", "auto"):
         errors.append("产品密钥来源无效。")
-    if p["system"] != "ubuntu" and p.get("windows_product_key_preset") == "custom" and not p.get("windows_product_key"):
+    if p["system"] in renderers.WINDOWS_SYSTEMS and p.get("windows_product_key_preset") == "custom" and not p.get("windows_product_key"):
         errors.append("手动填写密钥时必须提供产品密钥。")
     if not name:
         errors.append("方案名称不能为空。")
@@ -413,46 +371,6 @@ async def api_change_password(request: Request):
     return response
 
 
-@app.post("/plans/save")
-async def save_plan(request: Request):
-    form = await request.form()
-    csrf = str(form.get("csrf", ""))
-    require(request, csrf)
-    plan_id = int(form["plan_id"]) if form.get("plan_id") else None
-    previous = None
-    if plan_id:
-        with store.connect() as db:
-            row = db.execute("SELECT data FROM plans WHERE id=?", (plan_id,)).fetchone()
-        if not row:
-            raise HTTPException(404)
-        previous = store.open_plan(row["data"])
-    p = parse_form(form, previous)
-    name = str(form.get("name", "")).strip()[:100]
-    errors = renderers.validate(p)
-    if p.get("windows_product_key_preset") not in ("none", "custom", "auto"):
-        errors.append("产品密钥来源无效。")
-    if p["system"] != "ubuntu" and p.get("windows_product_key_preset") == "custom" and not p.get("windows_product_key"):
-        errors.append("选择手动填写时，请提供产品密钥；不使用密钥请选择“我没有密钥”。")
-    if not name:
-        errors.append("方案名称不能为空。")
-    if errors:
-        return view(request, "plan.html", csrf=csrf, plan={**p, "windows_password": "", "windows_product_key": "", "domain_password": ""}, name=name,
-                    plan_id=plan_id, versions=[], error="；".join(errors), info="")
-    filename, content, digest = renderers.output(p)
-    now = int(time.time())
-    stored = store.seal_plan(p)
-    with store.connect() as db:
-        if plan_id:
-            db.execute("UPDATE plans SET name=?,data=?,updated_at=? WHERE id=?", (name, stored, now, plan_id))
-        else:
-            cur = db.execute("INSERT INTO plans(name,data,created_at,updated_at) VALUES (?,?,?,?)", (name, stored, now, now))
-            plan_id = cur.lastrowid
-        db.execute("INSERT INTO versions(plan_id,data,sha256,created_at,filename,output) VALUES (?,?,?,?,?,?)",
-                   (plan_id, stored, digest, now, filename, store.seal_blob(content)))
-    store.audit("save_version", f"plan={plan_id} sha256={digest}")
-    return RedirectResponse(f"/plans/{plan_id}", 303)
-
-
 def get_version(plan_id, version_id):
     with store.connect() as db:
         row = db.execute("SELECT data,sha256,filename,output FROM versions WHERE plan_id=? AND id=?", (plan_id, version_id)).fetchone()
@@ -467,100 +385,18 @@ def get_version(plan_id, version_id):
     return p, filename, content, digest
 
 
-@app.get("/plans/{plan_id}/versions/{version_id}/preview", response_class=HTMLResponse)
-def preview(request: Request, plan_id: int, version_id: int):
-    require(request)
-    p, name, content, digest = get_version(plan_id, version_id)
-    displayed = content.decode("utf-8")
-    if p.get("windows_password"):
-        displayed = displayed.replace(escape(p["windows_password"], quote=False), "********")
-    if p.get("password_hash"):
-        displayed = displayed.replace(p["password_hash"], "********")
-    if p.get("windows_product_key"):
-        displayed = displayed.replace(p["windows_product_key"].upper(), "********")
-    if p.get("domain_password"):
-        displayed = displayed.replace(escape(p["domain_password"], quote=False), "********")
-    return view(request, "preview.html", plan_id=plan_id, version_id=version_id, filename=name, content=displayed,
-                digest=digest, iso_name=p.get("iso_name", ""), notes=p.get("notes", ""),
-                invalid_static_network=p.get("system") == "ubuntu" and p.get("ubuntu_network_mode") == "static"
-                and "/" not in p.get("ubuntu_static_address", ""),
-                is_manual=p.get("disk_mode") == "interactive",
-                needs_key_choice=p.get("system") != "ubuntu" and p.get("windows_product_key_preset") == "none")
-
-
 @app.get("/plans/{plan_id}/versions/{version_id}/download")
 def download(request: Request, plan_id: int, version_id: int):
     require(request)
     p, filename, content, _ = get_version(plan_id, version_id)
-    if p.get("system") == "ubuntu" and p.get("ubuntu_network_mode") == "static" and "/" not in p.get("ubuntu_static_address", ""):
-        return RedirectResponse(f"/plans/{plan_id}/versions/{version_id}/preview", 303)
-    media_type = "application/xml; charset=utf-8" if p["system"] != "ubuntu" else "text/yaml; charset=utf-8"
+    if p.get("system") in renderers.LINUX_SYSTEMS and p.get("ubuntu_network_mode") == "static" and "/" not in p.get("ubuntu_static_address", ""):
+        raise HTTPException(422, "静态 IP 缺少 CIDR 前缀长度，请在方案中修正后再下载。")
+    if p["system"] == "ubuntu":
+        media_type = "text/yaml; charset=utf-8"
+    elif p["system"] in renderers.WINDOWS_SYSTEMS:
+        media_type = "application/xml; charset=utf-8"
+    else:
+        media_type = "text/plain; charset=utf-8"
     store.audit("download", f"plan={plan_id} version={version_id} filename={filename}")
     return Response(content, media_type=media_type, headers={"Content-Disposition": f'attachment; filename="{filename}"',
                                                         "Cache-Control": "no-store"})
-
-
-def deletion_view(request: Request, *, title: str, detail: str, expected: str, action: str, back: str,
-                  error: str = ""):
-    return view(request, "confirm_delete.html", csrf=require(request), title=title, detail=detail,
-                expected=expected, action=action, back=back, error=error)
-
-
-@app.get("/plans/{plan_id}/delete", response_class=HTMLResponse)
-def confirm_delete_plan(request: Request, plan_id: int):
-    require(request)
-    with store.connect() as db:
-        row = db.execute("SELECT name FROM plans WHERE id=?", (plan_id,)).fetchone()
-        count = db.execute("SELECT COUNT(*) FROM versions WHERE plan_id=?", (plan_id,)).fetchone()[0]
-    if not row:
-        raise HTTPException(404)
-    return deletion_view(request, title="删除整个方案", detail=f"方案包含 {count} 个历史版本；删除后无法在平台中恢复。已绑定的 PXE 启动配置保留其文件快照。",
-                         expected=row["name"], action=f"/plans/{plan_id}/delete", back=f"/plans/{plan_id}")
-
-
-@app.post("/plans/{plan_id}/delete")
-def delete_plan(request: Request, plan_id: int, csrf: str = Form(...), confirmation: str = Form(...)):
-    require(request, csrf)
-    with store.connect() as db:
-        row = db.execute("SELECT name FROM plans WHERE id=?", (plan_id,)).fetchone()
-        if not row:
-            raise HTTPException(404)
-        if confirmation != row["name"]:
-            return deletion_view(request, title="删除整个方案", detail="删除后无法在平台中恢复；已绑定的 PXE 启动配置保留其文件快照。",
-                                 expected=row["name"], action=f"/plans/{plan_id}/delete", back=f"/plans/{plan_id}", error="输入的方案名称不一致。")
-        db.execute("DELETE FROM versions WHERE plan_id=?", (plan_id,))
-        db.execute("DELETE FROM plans WHERE id=?", (plan_id,))
-    store.audit("delete_plan", f"plan={plan_id}")
-    return RedirectResponse("/", 303)
-
-
-@app.get("/plans/{plan_id}/versions/{version_id}/delete", response_class=HTMLResponse)
-def confirm_delete_version(request: Request, plan_id: int, version_id: int):
-    require(request)
-    with store.connect() as db:
-        row = db.execute("SELECT sha256 FROM versions WHERE plan_id=? AND id=?", (plan_id, version_id)).fetchone()
-    if not row:
-        raise HTTPException(404)
-    return deletion_view(request, title=f"删除版本 {version_id}",
-                         detail=f"SHA-256：{row['sha256']}。删除后无法从方案下载该历史输出；若它是最后一个版本，方案参数仍作为草稿保留。已绑定的 PXE 启动配置保留其文件快照。",
-                         expected=str(version_id), action=f"/plans/{plan_id}/versions/{version_id}/delete", back=f"/plans/{plan_id}")
-
-
-@app.post("/plans/{plan_id}/versions/{version_id}/delete")
-def delete_version(request: Request, plan_id: int, version_id: int, csrf: str = Form(...), confirmation: str = Form(...)):
-    require(request, csrf)
-    with store.connect() as db:
-        row = db.execute("SELECT sha256 FROM versions WHERE plan_id=? AND id=?", (plan_id, version_id)).fetchone()
-        if not row:
-            raise HTTPException(404)
-        was_latest = db.execute("SELECT id FROM versions WHERE plan_id=? ORDER BY id DESC LIMIT 1", (plan_id,)).fetchone()[0] == version_id
-        if confirmation != str(version_id):
-            return deletion_view(request, title=f"删除版本 {version_id}", detail="删除后无法恢复这个历史输出。",
-                                 expected=str(version_id), action=f"/plans/{plan_id}/versions/{version_id}/delete", back=f"/plans/{plan_id}", error="输入的版本号不一致。")
-        db.execute("DELETE FROM versions WHERE plan_id=? AND id=?", (plan_id, version_id))
-        if was_latest:
-            latest = db.execute("SELECT data,created_at FROM versions WHERE plan_id=? ORDER BY id DESC LIMIT 1", (plan_id,)).fetchone()
-            if latest:
-                db.execute("UPDATE plans SET data=?,updated_at=? WHERE id=?", (latest["data"], latest["created_at"], plan_id))
-    store.audit("delete_version", f"plan={plan_id} version={version_id} sha256={row['sha256']}")
-    return RedirectResponse(f"/plans/{plan_id}", 303)

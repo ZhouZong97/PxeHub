@@ -14,14 +14,14 @@ const pageTitles = {
   storage: ['存储管理', '扩容镜像存储空间，支持宿主机本地其他目录、SMB 与 NFS 网络共享挂载'],
   drivers: ['驱动管理', '上传 .zip/.7z 驱动包，自动识别 INF 分类并在 WinPE 与目标系统阶段注入'],
   'profiles-windows': ['启动配置 · Windows', '管理 Windows 原版图形安装、WinPE 引导与全自动 WIM 部署配置（BIOS / UEFI 固件隔离）'],
-  'profiles-linux': ['启动配置 · Linux', '管理 Ubuntu Server 原版 ISO 启动与全自动 Autoinstall 无人值守绑定（BIOS / UEFI 固件隔离）'],
-  'pxe-menu': ['PXE 引导菜单', '自定义客户端进入 PXE 菜单时的显示顺序与隐藏项（同时作用于 BIOS iPXE 与 UEFI GRUB）'],
+  'profiles-linux': ['启动配置 · Linux', '管理 Ubuntu / CentOS 9 / Debian / Kali / Arch / Deepin / UOS 原版启动与全自动部署绑定（BIOS / UEFI 安全启动）'],
+  'pxe-menu': ['启动配置 · PXE 引导菜单', '自定义客户端进入 PXE 菜单时的显示顺序与隐藏项（同时作用于 BIOS iPXE 与 UEFI GRUB）'],
   events: ['任务与日志', '追踪部署任务状态、收集安装日志、查看客户端启动记录与系统审计'],
-  plans: ['自动安装方案', '管理 Ubuntu Autoinstall 与 Windows Unattend 无人值守方案及历史版本'],
-  'plan-new': ['新建方案', '创建新的 Ubuntu Server 或 Windows 无人值守安装方案'],
-  account: ['系统与账户设置', '配置日志保留策略并修改管理员登录密码'],
+  plans: ['自动安装方案 · 方案列表', '管理 Linux（Ubuntu / CentOS 9 / Debian / Kali / Arch）与 Windows 无人值守方案及历史版本'],
+  'plan-new': ['自动安装方案 · 新建方案', '创建新的 Linux 或 Windows 无人值守安装方案'],
+  account: ['系统与账户设置', '配置访问 IP 白名单、日志保留策略并修改管理员登录密码'],
   'doc-quickstart': ['使用说明 · 快速上手', '4 步完成局域网 PXE 装机与 BIOS/UEFI 固件隔离说明'],
-  'doc-ubuntu': ['使用说明 · Ubuntu 部署指南', 'Ubuntu Server 原版安装与全自动 Autoinstall 配置要点'],
+  'doc-ubuntu': ['使用说明 · Linux 部署指南', 'Ubuntu / CentOS 9 / Debian / Kali / Arch / Deepin / UOS 原版与无人值守要点'],
   'doc-windows': ['使用说明 · Windows 部署指南', 'Windows 原版图形安装、全自动 WIM 部署与封装恢复对比'],
   'doc-drivers': ['使用说明 · 驱动管理说明', '驱动包打包规范、自动 INF 分类、多包合并与机型匹配'],
   'doc-secureboot': ['使用说明 · UEFI 安全启动', 'Secure Boot 签名链路与 Windows 首次免 U 盘 MOK 注册步骤'],
@@ -65,7 +65,9 @@ const pageFromHash = () => {
 }
 const selected = ref(pageFromHash())
 const openMenuKeys = ref([
-  ...(selected.value.startsWith('profiles-') ? ['profiles-menu'] : []),
+  ...(['images', 'storage', 'drivers'].includes(selected.value) ? ['resources-menu'] : []),
+  ...((selected.value.startsWith('profiles-') || selected.value === 'pxe-menu') ? ['profiles-menu'] : []),
+  ...((selected.value === 'plans' || selected.value === 'plan-new' || /^plan-\d+$/.test(selected.value)) ? ['plans-menu'] : []),
   ...(selected.value.startsWith('doc-') ? ['docs'] : []),
 ])
 const menuSelectedKey = computed(() => /^plan-\d+$/.test(selected.value) ? 'plans' : selected.value)
@@ -74,13 +76,19 @@ const headerInfo = computed(() => pageTitles[selected.value] || ['编辑方案',
 function navigate(page) {
   selected.value = page
   location.hash = page
-  if (page.startsWith('profiles-') && !openMenuKeys.value.includes('profiles-menu')) {
+  if (['images', 'storage', 'drivers'].includes(page) && !openMenuKeys.value.includes('resources-menu')) {
+    openMenuKeys.value = [...openMenuKeys.value, 'resources-menu']
+  }
+  if ((page.startsWith('profiles-') || page === 'pxe-menu') && !openMenuKeys.value.includes('profiles-menu')) {
     openMenuKeys.value = [...openMenuKeys.value, 'profiles-menu']
+  }
+  if ((page === 'plans' || page === 'plan-new' || /^plan-\d+$/.test(page)) && !openMenuKeys.value.includes('plans-menu')) {
+    openMenuKeys.value = [...openMenuKeys.value, 'plans-menu']
   }
   if (page.startsWith('doc-') && !openMenuKeys.value.includes('docs')) {
     openMenuKeys.value = [...openMenuKeys.value, 'docs']
   }
-  if (['overview', 'images', 'storage', 'drivers', 'profiles-windows', 'profiles-linux', 'events'].includes(page)) reload()
+  if (['overview', 'images', 'storage', 'drivers', 'profiles-windows', 'profiles-linux', 'pxe-menu', 'events'].includes(page)) reload()
 }
 
 const uploading = ref(false)
@@ -102,6 +110,8 @@ const networkRate = ref({ rx: 0, tx: 0 })
 const trafficSamples = ref([])
 const switching = ref(false)
 const bootPassword = ref({ password: '', confirm: '' })
+const whitelistText = ref('')
+const savingWhitelist = ref(false)
 const passwordForm = ref({ old: '', new: '', confirm: '' })
 let previousNetwork = null
 let lastActivity = Date.now()
@@ -118,7 +128,9 @@ async function recordActivity() {
 const gib = value => (value / 1024 ** 3).toFixed(1)
 const speed = value => value >= 1048576 ? `${(value / 1048576).toFixed(1)} MiB/s` : `${(value / 1024).toFixed(1)} KiB/s`
 
-const ubuntuImages = computed(() => state.value.images.filter(x => x.kind === 'ubuntu'))
+const linuxKinds = ['ubuntu', 'centos', 'debian', 'kali', 'arch', 'deepin', 'uos']
+const linuxImages = computed(() => state.value.images.filter(x => linuxKinds.includes(x.kind)))
+const autoLinuxImages = computed(() => linuxImages.value.filter(x => x.kind === 'ubuntu' || ['ubuntu', 'anaconda', 'netboot', 'arch'].includes(x.boot_mode)))
 const winpeImages = computed(() => state.value.images.filter(x => (x.kind === 'winpe' || x.kind === 'windows_iso') && x.boot_dir))
 const wimImages = computed(() => state.value.images.filter(x => (x.kind === 'wim' || x.kind === 'windows_iso') && x.wim_path))
 const windowsProfiles = computed(() => state.value.profiles.filter(x => x.kind === 'windows'))
@@ -130,7 +142,25 @@ function onWimImageChange() {
   const list = chosenWimImage.value?.wim_indexes || []
   if (list.length) winProfile.value.wim_index = list[0].index
 }
-const imageBadges = { ubuntu: ['Ubuntu 原版 ISO', 'green'], winpe: ['WinPE（wimboot）', 'purple'], windows_iso: ['Windows ISO（WinPE + WIM）', 'arcoblue'], wim: ['自定义 WIM/ESD', 'cyan'] }
+const imageBadges = {
+  ubuntu: ['Ubuntu 原版 ISO', 'green'],
+  centos: ['CentOS 9 / RHEL 9 ISO', 'blue'],
+  debian: ['Debian 镜像', 'cyan'],
+  kali: ['Kali Linux 镜像', 'purple'],
+  arch: ['Arch Linux ISO', 'arcoblue'],
+  deepin: ['Deepin Live (NFS)', 'green'],
+  uos: ['统信 UOS 镜像', 'orangered'],
+  winpe: ['WinPE（wimboot）', 'purple'],
+  windows_iso: ['Windows ISO（WinPE + WIM）', 'arcoblue'],
+  wim: ['自定义 WIM/ESD', 'cyan'],
+}
+const linuxBootModeLabels = {
+  ubuntu: 'HTTP ISO 直启',
+  anaconda: 'HTTP 解压树 (inst.repo)',
+  netboot: 'Netboot 在线安装',
+  arch: 'HTTP 解压树 (archiso)',
+  live_nfs: 'NFS 只读根挂载',
+}
 function onWinVersionChange(versionId) {
   const v = (state.value.windows_versions || []).find(x => x.id === versionId)
   if (!v) return
@@ -145,7 +175,7 @@ const taskStatus = {
 }
 const stageNames = {
   menu_selected: '选择启动项', config_fetched: '获取配置', installing: '开始安装', installed: '安装完成',
-  first_boot: '首次启动完成', failed: '安装失败', retry_requested: '触发失败重试',
+  first_boot: '首次启动完成', failed: '安装失败',
 }
 const auditActionNames = {
   login: '管理员登录', logout: '退出登录', change_password: '修改后台密码',
@@ -159,7 +189,7 @@ const auditActionNames = {
   profile_create: '创建启动配置', profile_delete: '删除启动配置',
   pxe_create_profile: '创建启动配置', pxe_profile_state: '切换启动配置状态', pxe_delete_profile: '删除启动配置',
   pxe_menu_update: '更新 PXE 菜单配置', pxe_menu_reset: '重置 PXE 菜单配置',
-  task_retry: '任务失败重试', log_retention_update: '更新日志保留时间', logs_purged: '清理过期日志',
+  access_whitelist_update: '更新访问 IP 白名单', log_retention_update: '更新日志保留时间', logs_purged: '清理过期日志',
   storage_add: '新增存储池', storage_add_failed: '新增存储池失败', storage_default: '切换默认存储池', storage_remount: '重新挂载存储池', storage_delete: '删除存储池',
 }
 const filteredTasks = computed(() => {
@@ -177,8 +207,17 @@ const filteredAudit = computed(() => {
   if (!q) return auditLogs.value
   return auditLogs.value.filter(a => [a.action, auditActionNames[a.action], a.detail].some(v => String(v || '').toLowerCase().includes(q)))
 })
-const chosenImage = computed(() => ubuntuImages.value.find(x => x.id === profile.value.image_id))
-const compatibleVersions = computed(() => chosenImage.value ? state.value.versions.filter(v => v.ubuntu_version && chosenImage.value.name.includes(v.ubuntu_version)) : [])
+const chosenImage = computed(() => autoLinuxImages.value.find(x => x.id === profile.value.image_id))
+const compatibleVersions = computed(() => {
+  if (!chosenImage.value) return []
+  const img = chosenImage.value
+  return state.value.versions.filter(v => {
+    const sys = v.system || 'ubuntu'
+    if (img.kind === 'ubuntu') return sys === 'ubuntu' && v.ubuntu_version && img.name.includes(v.ubuntu_version)
+    if (img.boot_mode === 'anaconda') return sys === 'centos'
+    return sys === img.kind
+  })
+})
 
 async function api(path, options = {}) {
   const response = await fetch(path, { credentials: 'same-origin', cache: 'no-store', ...options, headers: { 'X-CSRF-Token': state.value.csrf, ...(options.headers || {}) } })
@@ -190,6 +229,7 @@ async function reload() {
   try {
     state.value = await api('/api/platform/bootstrap')
     if (state.value.log_retention_days) logRetentionDays.value = Number(state.value.log_retention_days)
+    whitelistText.value = (state.value.allowed_cidrs || []).join('\n')
     events.value = await api('/api/platform/events')
     tasks.value = await api('/api/platform/tasks')
     auditLogs.value = await api('/api/platform/audit')
@@ -355,9 +395,11 @@ async function upload() {
 }
 async function createProfile() {
   if (!profile.value.name.trim()) return Message.warning('请填写启动项名称')
-  if (!profile.value.image_id) return Message.warning('请先选择 Ubuntu ISO')
-  if (!profile.value.version_id) return Message.warning('请选择同版本 Ubuntu 自动安装方案')
-  try { await api('/api/platform/profiles', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...profile.value, kind: 'ubuntu' }) }); Message.success('Ubuntu 自动安装配置已创建'); profile.value = { name: '', image_id: undefined, version_id: undefined }; await reload() }
+  if (!profile.value.image_id) return Message.warning('请先选择 Linux 镜像')
+  if (!profile.value.version_id) return Message.warning('请选择对应的自动安装方案')
+  const ver = state.value.versions.find(v => v.id === profile.value.version_id)
+  const kind = ver?.system || 'ubuntu'
+  try { await api('/api/platform/profiles', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...profile.value, kind }) }); Message.success('Linux 自动安装配置已创建'); profile.value = { name: '', image_id: undefined, version_id: undefined }; await reload() }
   catch (error) { Message.error(String(error.message || error)) }
 }
 async function createWinProfile() {
@@ -482,6 +524,20 @@ async function resetPxeMenu() {
   } catch (error) { Message.error(String(error.message || error)) }
   finally { savingMenu.value = false }
 }
+async function saveWhitelist() {
+  savingWhitelist.value = true
+  try {
+    const res = await api('/api/platform/access-whitelist', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cidrs: whitelistText.value }),
+    })
+    whitelistText.value = (res.cidrs || []).join('\n')
+    Message.success(res.cidrs.length ? `IP 白名单已生效（${res.cidrs.length} 条网段）` : '已清空 IP 白名单（允许全部内网访问）')
+    await reload()
+  } catch (error) { Message.error(String(error.message || error)) }
+  finally { savingWhitelist.value = false }
+}
 async function changePassword() {
   if (passwordForm.value.new !== passwordForm.value.confirm) return Message.warning('两次新密码不一致')
   try { await api('/api/account/password', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(passwordForm.value) }); Message.success('密码已修改，请重新登录'); location.replace('/login') }
@@ -505,7 +561,7 @@ onMounted(() => {
       <div class="brand">
         <span class="brand-mark">◇</span>
         <span>PxeHub</span>
-        <a-tag size="small" color="arcoblue" style="margin-left:auto">v0.0.1</a-tag>
+        <a-tag size="small" color="arcoblue" style="margin-left:auto">v0.0.2</a-tag>
       </div>
       <a-menu
         class="sidebar-menu"
@@ -514,24 +570,32 @@ onMounted(() => {
         @menu-item-click="navigate"
       >
         <a-menu-item key="overview"><template #icon><icon-dashboard /></template>部署概览</a-menu-item>
-        <a-menu-item key="images"><template #icon><icon-storage /></template>镜像管理</a-menu-item>
-        <a-menu-item key="storage"><template #icon><icon-folder /></template>存储管理</a-menu-item>
-        <a-menu-item key="drivers"><template #icon><icon-tool /></template>驱动管理</a-menu-item>
+        <a-sub-menu key="resources-menu">
+          <template #icon><icon-storage /></template>
+          <template #title>资源管理</template>
+          <a-menu-item key="images">镜像管理</a-menu-item>
+          <a-menu-item key="storage">存储管理</a-menu-item>
+          <a-menu-item key="drivers">驱动管理</a-menu-item>
+        </a-sub-menu>
         <a-sub-menu key="profiles-menu">
           <template #icon><icon-apps /></template>
           <template #title>启动配置</template>
           <a-menu-item key="profiles-windows">Windows 启动配置</a-menu-item>
           <a-menu-item key="profiles-linux">Linux 启动配置</a-menu-item>
+          <a-menu-item key="pxe-menu">PXE 引导菜单</a-menu-item>
         </a-sub-menu>
-        <a-menu-item key="pxe-menu"><template #icon><icon-list /></template>PXE 引导菜单</a-menu-item>
+        <a-sub-menu key="plans-menu">
+          <template #icon><icon-file /></template>
+          <template #title>自动安装方案</template>
+          <a-menu-item key="plans">方案列表</a-menu-item>
+          <a-menu-item key="plan-new">新建方案</a-menu-item>
+        </a-sub-menu>
         <a-menu-item key="events"><template #icon><icon-history /></template>任务与日志</a-menu-item>
-        <a-menu-item key="plans"><template #icon><icon-file /></template>自动安装方案</a-menu-item>
-        <a-menu-item key="plan-new"><template #icon><icon-plus-circle /></template>新建方案</a-menu-item>
         <a-sub-menu key="docs">
           <template #icon><icon-book /></template>
           <template #title>使用说明</template>
           <a-menu-item key="doc-quickstart">快速上手</a-menu-item>
-          <a-menu-item key="doc-ubuntu">Ubuntu 部署指南</a-menu-item>
+          <a-menu-item key="doc-ubuntu">Linux 部署指南</a-menu-item>
           <a-menu-item key="doc-windows">Windows 部署指南</a-menu-item>
           <a-menu-item key="doc-drivers">驱动管理说明</a-menu-item>
           <a-menu-item key="doc-secureboot">UEFI 安全启动</a-menu-item>
@@ -595,7 +659,8 @@ onMounted(() => {
                 <a-tag :color="state.pxe_password_enabled ? 'green' : state.pxe_password_set ? 'gray' : 'orange'">{{ state.pxe_password_enabled ? '已开启' : state.pxe_password_set ? '已关闭' : '尚未设置' }}</a-tag>
               </a-space>
             </div>
-            <p class="hint">可按需开关。开启后进入 iPXE 部署菜单需输入用户名 <code>admin</code> 与下方密码（至少 10 位）；关闭后客户端可直接进入菜单。修改密码会使先前的启动授权立即失效。</p>
+            <p class="hint">可按需开关。开启后进入 Legacy BIOS（iPXE）与 UEFI Secure Boot（GRUB）部署菜单均需输入用户名 <code>admin</code> 与下方密码（至少 10 位）；本地硬盘启动无需密码。修改密码会使先前的启动授权立即失效。</p>
+            <a-alert v-if="state.pxe_password_enabled && !state.pxe_grub_auth_ready" type="warning" style="margin-bottom:12px">检测到旧版 PXE 密码尚未生成 UEFI GRUB 校验哈希，请重新保存一次密码以启用 UEFI 安全启动菜单密码保护。</a-alert>
             <div class="inline-form">
               <a-input-password v-model="bootPassword.password" placeholder="设置新密码，至少 10 位" style="width:260px" />
               <a-input-password v-model="bootPassword.confirm" placeholder="再次输入新密码" style="width:260px" />
@@ -816,32 +881,33 @@ onMounted(() => {
 
         <template v-if="selected==='profiles-linux'">
           <div class="panel">
-            <h2>Ubuntu 原版 ISO 直接启动（手动交互）</h2>
-            <a-alert type="success">上传 Ubuntu Server ISO 后自动在 PXE 菜单中出现 <code>[Original ISO]</code>，BIOS 与 UEFI（含安全启动）下均可免配置直接进入官方安装界面。</a-alert>
-            <a-table :data="ubuntuImages" :pagination="false" :scroll="{ x: 'max-content' }" table-layout-fixed row-key="id" style="margin-top:16px">
+            <h2>Linux 原版镜像直接启动（手动交互）</h2>
+            <a-alert type="success">支持 Ubuntu、CentOS 9+、Debian、Kali、Arch、Deepin 与统信 UOS。非 Ubuntu 内核已在导入时自动使用 PxeHub MOK 密钥签名；Deepin / UOS Live 镜像自动通过只读 NFS 挂载启动。</a-alert>
+            <a-table :data="linuxImages" :pagination="false" :scroll="{ x: 'max-content' }" table-layout-fixed row-key="id" style="margin-top:16px">
               <template #columns>
-                <a-table-column title="Ubuntu ISO" :width="420"><template #cell="{record}"><ExpandCell :text="record.name" /></template></a-table-column>
-                <a-table-column title="启动方式" :width="140"><template #cell><a-tag class="cell-nowrap" color="green">原版安装</a-tag></template></a-table-column>
+                <a-table-column title="镜像文件名" :width="380"><template #cell="{record}"><ExpandCell :text="record.name" /></template></a-table-column>
+                <a-table-column title="发行版" :width="175"><template #cell="{record}"><a-tag class="cell-nowrap" :color="(imageBadges[record.kind]||[])[1]||'green'">{{ (imageBadges[record.kind]||[record.kind])[0] }}</a-tag></template></a-table-column>
+                <a-table-column title="引导模式" :width="190"><template #cell="{record}"><a-tag class="cell-nowrap">{{ linuxBootModeLabels[record.boot_mode] || '原版安装' }}</a-tag></template></a-table-column>
               </template>
             </a-table>
           </div>
 
           <div class="panel">
-            <h2>创建 Ubuntu 全自动无人值守绑定</h2>
+            <h2>创建 Linux 全自动无人值守绑定</h2>
             <div class="inline-form">
-              <a-input v-model="profile.name" placeholder="* 启动项名称，如 Ubuntu26-UEFI" style="width:260px" />
-              <a-select v-model="profile.image_id" placeholder="* 选择 Ubuntu ISO" style="width:300px" @change="profile.version_id=undefined">
-                <a-option v-for="i in ubuntuImages" :key="i.id" :value="i.id">{{ i.name }}</a-option>
+              <a-input v-model="profile.name" placeholder="* 启动项名称，如 CentOS9-UEFI" style="width:260px" />
+              <a-select v-model="profile.image_id" placeholder="* 选择 Linux 镜像" style="width:300px" @change="profile.version_id=undefined">
+                <a-option v-for="i in autoLinuxImages" :key="i.id" :value="i.id">{{ i.name }}</a-option>
               </a-select>
-              <a-select v-model="profile.version_id" placeholder="* 选择同版本方案" style="width:300px">
-                <a-option v-for="v in compatibleVersions" :key="v.id" :value="v.id">{{ v.plan_name }} · {{ v.ubuntu_version }} · 版本 {{ v.id }}</a-option>
+              <a-select v-model="profile.version_id" placeholder="* 选择匹配方案" style="width:300px">
+                <a-option v-for="v in compatibleVersions" :key="v.id" :value="v.id">{{ v.plan_name }} · {{ v.ubuntu_version || v.system }} · 版本 {{ v.id }}</a-option>
               </a-select>
-              <a-tooltip :content="!profile.name.trim() ? '请先填写启动项名称' : !profile.image_id ? '请先选择 Ubuntu ISO' : !profile.version_id ? '请先选择同版本方案' : '创建 Ubuntu 自动安装配置'">
+              <a-tooltip :content="!profile.name.trim() ? '请先填写启动项名称' : !profile.image_id ? '请先选择 Linux 镜像' : !profile.version_id ? '请先选择匹配方案' : '创建 Linux 自动安装配置'">
                 <a-button type="primary" @click="createProfile">创建</a-button>
               </a-tooltip>
             </div>
-            <a-alert v-if="chosenImage && !compatibleVersions.length" type="warning" style="margin-top:16px">该 ISO 暂无同版本 Ubuntu 方案，请先到「自动安装方案」创建对应版本方案。</a-alert>
-            <p class="hint">带 <span style="color:rgb(var(--danger-6))">*</span> 为必填项；自动配置按固件隔离显示（UEFI 仅显示 UEFI 方案，BIOS 仅显示 BIOS 方案）。</p>
+            <a-alert v-if="chosenImage && !compatibleVersions.length" type="warning" style="margin-top:16px">该镜像暂无匹配的自动安装方案，请先到「自动安装方案 → 新建方案」创建对应系统方案。</a-alert>
+            <p class="hint">带 <span style="color:rgb(var(--danger-6))">*</span> 为必填项；支持 Ubuntu (Autoinstall)、CentOS 9 / UOS 服务器版 (Kickstart)、Debian / Kali (Preseed) 与 Arch (自动脚本，需联网)。Deepin / UOS 桌面版通过上方原版交互（NFS）直接启动。</p>
           </div>
 
           <div class="panel">
@@ -849,7 +915,7 @@ onMounted(() => {
             <a-table :data="linuxProfiles" :pagination="false" :scroll="{ x: 'max-content' }" table-layout-fixed row-key="id">
               <template #columns>
                 <a-table-column title="名称" :width="140"><template #cell="{record}"><ExpandCell :text="record.name" /></template></a-table-column>
-                <a-table-column title="类型" :width="125"><template #cell><a-tag class="cell-nowrap" color="green">Ubuntu Auto</a-tag></template></a-table-column>
+                <a-table-column title="类型" :width="140"><template #cell="{record}"><a-tag class="cell-nowrap" color="green">{{ (record.kind||'ubuntu').toUpperCase() }} Auto</a-tag></template></a-table-column>
                 <a-table-column title="固件" :width="85"><template #cell="{record}"><a-tag class="cell-nowrap">{{ (record.firmware||'uefi').toUpperCase() }}</a-tag></template></a-table-column>
                 <a-table-column title="镜像" :width="340"><template #cell="{record}"><ExpandCell :text="record.image_name" /></template></a-table-column>
                 <a-table-column title="方案版本" :width="110"><template #cell="{record}"><span class="cell-nowrap">版本 {{ record.version_id }}</span></template></a-table-column>
@@ -1014,6 +1080,14 @@ onMounted(() => {
         <DocsWorkspace v-if="selected.startsWith('doc-')" :section="selected" />
 
         <template v-if="selected==='account'">
+          <div class="panel" style="max-width:620px">
+            <h2>文件与共享 IP 网段白名单</h2>
+            <a-textarea v-model="whitelistText" :auto-size="{ minRows: 3, maxRows: 8 }" placeholder="每行一个 IP 或网段（留空表示不限制），例如：&#10;192.168.1.0/24&#10;10.10.0.0/16" />
+            <div style="margin-top:12px">
+              <a-button type="primary" :loading="savingWhitelist" @click="saveWhitelist">保存并热生效</a-button>
+            </div>
+            <p class="hint">同时作用于 HTTP 文件服务（8000 端口）、只读 SMB 共享（445 端口）与只读 NFS 共享（2049 端口），保存后 2 秒内自动热生效，无需重启容器；本机回环地址始终放行。</p>
+          </div>
           <div class="panel" style="max-width:620px">
             <h2>日志保留时间设置</h2>
             <div class="inline-form">

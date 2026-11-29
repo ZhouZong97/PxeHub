@@ -16,7 +16,7 @@ WORKDIR /srv/generator
 RUN apt-get update && apt-get install -y --no-install-recommends xorriso 7zip wimtools && rm -rf /var/lib/apt/lists/* && 7z i >/dev/null
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-RUN sed -i 's|deb.debian.org|mirrors.tuna.tsinghua.edu.cn|g' /etc/apt/sources.list.d/debian.sources && apt-get update && apt-get install -y --no-install-recommends cifs-utils nfs-common && rm -rf /var/lib/apt/lists/*
+RUN sed -i 's|deb.debian.org|mirrors.tuna.tsinghua.edu.cn|g' /etc/apt/sources.list.d/debian.sources && apt-get update && apt-get install -y --no-install-recommends cifs-utils nfs-common sbsigntool && rm -rf /var/lib/apt/lists/*
 COPY app ./app
 COPY --from=web-build /build/app/platform_web ./app/platform_web
 COPY --from=winpe-build /build/pppfetch.exe ./app/data/pppfetch.exe

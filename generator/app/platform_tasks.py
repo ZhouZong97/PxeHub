@@ -42,27 +42,6 @@ def task_logs(request: Request, task_id: int):
     return {"task": dict(task), "logs": logs}
 
 
-@router.post("/api/platform/tasks/{task_id}/retry")
-def retry_task(request: Request, task_id: int):
-    from . import platform as p
-    p._auth(request, request.headers.get("x-csrf-token", ""))
-    now = int(time.time())
-    with store.connect() as db:
-        task = db.execute("SELECT id,profile_id,client_mac,status,COALESCE(retry_count,0) AS retry_count FROM pxe_tasks WHERE id=?",
-                          (task_id,)).fetchone()
-        if not task:
-            raise HTTPException(404, "任务不存在")
-        next_retry = int(task["retry_count"]) + 1
-        db.execute("UPDATE pxe_tasks SET status='boot_requested',retry_count=?,last_error='',updated_at=? WHERE id=?",
-                   (next_retry, now, task_id))
-        db.execute("INSERT INTO pxe_boot_events(profile_id,client_mac,stage,created_at) VALUES (?,?,?,?)",
-                   (task["profile_id"], task["client_mac"], "retry_requested", now))
-        p._append_task_log(db, task_id, "warn", "admin",
-                           f"管理员触发失败重试（第 {next_retry} 次），状态已重置为等待客户端 PXE 启动", now)
-    store.audit("task_retry", f"task={task_id} mac={task['client_mac']} retry={next_retry}")
-    return {"task_id": task_id, "status": "boot_requested", "retry_count": next_retry}
-
-
 @router.get("/api/platform/audit")
 def audit_logs(request: Request):
     from . import platform as p

@@ -137,12 +137,23 @@ class RendererTests(unittest.TestCase):
         self.assertEqual(parts["home"]["size"], "80G")
         self.assertEqual(storage["swap"]["size"], "4G")
 
-    def test_interactive_windows_xml_parses(self):
+    def test_interactive_disk_mode_is_rejected(self):
         plan = {"system": "windows10", "firmware": "bios", "disk_mode": "interactive",
                 "hostname": "lab-1", "username": "Admin", "image_index": "1", "windows_password": "secret"}
+        self.assertTrue(any("自动清空指定磁盘" in e for e in renderers.validate(plan)))
+
+    def test_standalone_windows_long_post_ps_stays_within_259_chars(self):
+        long_ps = "\n".join(f'Write-Output "Step {i} configuring system"' for i in range(15))
+        plan = {"system": "windows11", "firmware": "uefi", "disk_mode": "wipe", "disk": "0",
+                "hostname": "lab-1", "username": "Admin", "image_index": "1", "windows_password": "secret",
+                "windows_auto_logon": True, "windows_post_ps": long_ps}
+        self.assertEqual(renderers.validate(plan), [])
         _, data, _ = renderers.output(plan)
-        ET.fromstring(data)
-        self.assertNotIn(b"InstallToAvailablePartition", data)
+        root = ET.fromstring(data)
+        cmds = [el.text for el in root.findall(".//{*}FirstLogonCommands//{*}CommandLine") if el.text]
+        self.assertGreater(len(cmds), 2)
+        for cmd in cmds:
+            self.assertLessEqual(len(cmd), 259)
 
     def test_windows_advanced_oobe_and_image_name(self):
         plan = {"system": "windows11", "firmware": "uefi", "disk_mode": "wipe", "disk": "0",
@@ -207,7 +218,7 @@ class RendererTests(unittest.TestCase):
         self.assertTrue(any("Administrator" in e for e in renderers.validate(plan)))
 
     def test_server_manual_setup_key(self):
-        plan = {"system": "windows_server", "firmware": "uefi", "disk_mode": "interactive",
+        plan = {"system": "windows_server", "firmware": "uefi", "disk_mode": "wipe", "disk": "0",
                 "hostname": "SERVER-01", "username": "administrator", "image_index": "2",
                 "windows_password": "local-secret", "windows_auto_logon": True,
                 "windows_product_key": "AAAAA-BBBBB-CCCCC-DDDDD-EEEEE"}
@@ -217,7 +228,7 @@ class RendererTests(unittest.TestCase):
                          "AAAAA-BBBBB-CCCCC-DDDDD-EEEEE")
 
     def test_server_without_key_requests_interactive_key_page(self):
-        plan = {"system": "windows_server", "firmware": "uefi", "disk_mode": "interactive",
+        plan = {"system": "windows_server", "firmware": "uefi", "disk_mode": "wipe", "disk": "0",
                 "hostname": "SERVER-01", "username": "administrator", "image_index": "2",
                 "windows_password": "local-secret", "windows_auto_logon": True}
         _, data, _ = renderers.output(plan)
@@ -227,7 +238,7 @@ class RendererTests(unittest.TestCase):
         self.assertEqual(root.findtext(".//{*}UserData/{*}ProductKey/{*}WillShowUI"), "Always")
 
     def test_server_auto_edition_key_is_unattended(self):
-        plan = {"system": "windows_server", "firmware": "uefi", "disk_mode": "interactive",
+        plan = {"system": "windows_server", "firmware": "uefi", "disk_mode": "wipe", "disk": "0",
                 "hostname": "SERVER-01", "username": "administrator", "image_index": "2",
                 "windows_password": "local-secret", "windows_auto_logon": True,
                 "windows_product_key_preset": "auto", "windows_edition": "server2022_standard"}
@@ -238,7 +249,7 @@ class RendererTests(unittest.TestCase):
         self.assertEqual(root.findtext(".//{*}UserData/{*}ProductKey/{*}WillShowUI"), "Never")
 
     def test_auto_edition_rejects_other_system(self):
-        plan = {"system": "windows_server", "firmware": "uefi", "disk_mode": "interactive",
+        plan = {"system": "windows_server", "firmware": "uefi", "disk_mode": "wipe", "disk": "0",
                 "hostname": "SERVER-01", "username": "administrator", "image_index": "2",
                 "windows_password": "local-secret", "windows_auto_logon": True,
                 "windows_product_key_preset": "auto", "windows_edition": "windows11_pro"}
@@ -370,6 +381,58 @@ class RendererTests(unittest.TestCase):
         self.assertIn("windowsPE", [s.attrib["pass"] for s in full_root.findall("{*}settings")])
         full_cmds = [c.text for c in full_root.findall(".//{*}FirstLogonCommands//{*}CommandLine")]
         self.assertTrue(any("-EncodedCommand" in c for c in full_cmds))
+
+    def test_centos9_kickstart_preseed_and_arch_renderers(self):
+        ks_plan = {
+            "system": "centos", "firmware": "uefi", "disk_mode": "wipe", "disk": "/dev/nvme0n1",
+            "storage_layout": "lvm", "hostname": "c9-node", "username": "ops",
+            "password_hash": "$6$salt$hash", "ubuntu_network_mode": "static",
+            "ubuntu_network_interface": "ens192", "ubuntu_static_address": "10.0.1.20/24",
+            "ubuntu_gateway": "10.0.1.1", "ubuntu_dns": "10.0.1.1,223.5.5.5",
+            "ubuntu_disable_ipv6": True, "packages": ["curl", "vim"],
+            "ubuntu_first_boot": "systemctl enable --now qemu-guest-agent",
+        }
+        name, data, _ = renderers.output(ks_plan)
+        self.assertEqual(name, "centos-ks.cfg")
+        text = data.decode()
+        self.assertIn("clearpart --all --initlabel --drives=nvme0n1", text)
+        self.assertIn("--bootproto=static --device=ens192 --ip=10.0.1.20 --netmask=255.255.255.0", text)
+        self.assertIn("--noipv6", text)
+        self.assertIn("autopart --type=lvm", text)
+        self.assertNotIn("reqpart --add-boot", text)
+        self.assertIn("# PXEHUB_NET_REPO", text)
+        self.assertIn("# PXEHUB_PRE_CALLBACK", text)
+
+        for distro in ("debian", "kali"):
+            ps_plan = {
+                "system": distro, "firmware": "bios", "disk_mode": "wipe", "disk": "/dev/sda",
+                "hostname": f"{distro}-01", "username": "admin", "password_hash": "$6$salt$hash",
+                "mirror": "tsinghua", "ubuntu_network_mode": "static",
+                "ubuntu_network_interface": "eth0", "ubuntu_static_address": "192.168.10.50/24",
+                "ubuntu_gateway": "192.168.10.1", "ubuntu_dns": "192.168.10.1",
+                "ubuntu_ssh_keys": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest admin@lab",
+            }
+            fname, pdata, _ = renderers.output(ps_plan)
+            self.assertEqual(fname, f"{distro}-preseed.cfg")
+            ptext = pdata.decode()
+            self.assertIn("d-i netcfg/get_netmask string 255.255.255.0", ptext)
+            self.assertIn("d-i mirror/https/hostname string mirrors.tuna.tsinghua.edu.cn", ptext)
+            if distro == "kali":
+                self.assertIn("d-i mirror/suite string kali-rolling", ptext)
+            self.assertIn("# PXEHUB_EARLY_CMD", ptext)
+
+        arch_plan = {
+            "system": "arch", "firmware": "uefi", "disk_mode": "wipe", "disk": "/dev/nvme0n1",
+            "hostname": "arch-01", "username": "arch", "password_hash": "$6$salt$hash",
+            "mirror": "tsinghua", "packages": ["git", "docker.io"],
+        }
+        aname, adata, _ = renderers.output(arch_plan)
+        self.assertEqual(aname, "arch-install.sh")
+        atext = adata.decode()
+        self.assertIn("systemctl stop reflector.service", atext)
+        self.assertIn("pacstrap -K /mnt base linux linux-firmware networkmanager grub sudo efibootmgr openssh git docker", atext)
+        self.assertIn("https://mirrors.tuna.tsinghua.edu.cn/archlinux/$repo/os/$arch", atext)
+        self.assertIn("grub-install --target=x86_64-efi --efi-directory=/boot --bootloader-id=GRUB --removable", atext)
 
 
 if __name__ == "__main__":

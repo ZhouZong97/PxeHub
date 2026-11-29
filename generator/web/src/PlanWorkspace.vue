@@ -14,6 +14,7 @@ const versions = ref([])
 const preview = ref(null)
 const busy = ref(false)
 const isUbuntu = computed(() => plan.value.system === 'ubuntu')
+const isLinux = computed(() => ['ubuntu', 'centos', 'debian', 'kali', 'arch'].includes(plan.value.system))
 const editions = computed(() => editor.value?.windows_catalog?.[plan.value.system] || [])
 const availableDrivers = computed(() => editor.value?.drivers || [])
 const commonPackages = computed(() => editor.value?.common_packages?.filter(x => x !== 'openssh-server') || [])
@@ -23,9 +24,17 @@ const applicationOptions = [
   ['Microsoft.WindowsFeedbackHub','反馈中心'],['MSTeams','Teams'],['Microsoft.XboxGamingOverlay','Xbox 游戏栏']
 ]
 const selectFields = {
-  system: [['ubuntu','Ubuntu Server'],['windows10','Windows 10'],['windows11','Windows 11'],['windows_server','Windows Server']],
+  system: [
+    ['ubuntu','Ubuntu Server'],
+    ['centos','CentOS 9 / RHEL 9 / UOS 服务器 (Kickstart)'],
+    ['debian','Debian (Preseed)'],
+    ['kali','Kali Linux (Preseed)'],
+    ['arch','Arch Linux (安装脚本 · 需联网)'],
+    ['windows10','Windows 10'],
+    ['windows11','Windows 11'],
+    ['windows_server','Windows Server'],
+  ],
   firmware: [['uefi','UEFI / GPT'],['bios','Legacy BIOS / MBR']],
-  disk_mode: [['wipe','自动清空指定磁盘'],['interactive','安装时人工选盘']],
   disk_match: [['path','按设备路径'],['serial','按完整磁盘序列号']],
   storage_layout: [['direct','整个磁盘 / ext4'],['lvm','整个磁盘 / LVM'],['custom','自定义容量']],
   computer_name_mode: [
@@ -58,7 +67,7 @@ const common = [
   ['notes','备注','textarea']
 ]
 const disk = [
-  ['disk_mode','安装方式','select'],['disk_match','选盘方式','select'],['disk','目标磁盘'],
+  ['disk_match','选盘方式','select'],['disk','目标磁盘'],
   ['storage_layout','分区方式','select'],['efi_mb','EFI 分区 MB','number'],
   ['msr_mb','MSR 分区 MB','number'],['system_mb','BIOS 系统保留 MB','number'],
   ['recovery_mb','恢复分区 MB（留空或 0 不创建）','number'],['windows_gb','Windows 分区 GB（0 为剩余）','number'],
@@ -118,22 +127,39 @@ const examples = {
   domain_password:'例如：加域账户密码',
   domain_ou:'例如：OU=Computers,DC=corp,DC=example,DC=com'
 }
+const linuxSystemMirrors = {
+  ubuntu: [['tsinghua','清华 TUNA'],['aliyun','阿里云'],['tencent','腾讯云'],['official','Ubuntu 官方'],['custom','自定义']],
+  centos: [['tsinghua','清华 TUNA (Stream 9)'],['aliyun','阿里云 (Stream 9)'],['tencent','腾讯云 (Stream 9)'],['official','CentOS Stream 9 官方'],['custom','自定义']],
+  debian: [['tsinghua','清华 TUNA'],['aliyun','阿里云'],['tencent','腾讯云'],['official','Debian 官方'],['custom','自定义']],
+  kali: [['tsinghua','清华 TUNA'],['aliyun','阿里云'],['tencent','腾讯云'],['official','Kali 官方'],['custom','自定义']],
+  arch: [['tsinghua','清华 TUNA'],['aliyun','阿里云'],['tencent','腾讯云'],['official','Arch 官方'],['custom','自定义']],
+}
+const linuxPanelTitle = computed(() => {
+  const map = { ubuntu: 'Ubuntu 安装选项', centos: 'CentOS 9 / RHEL 9 (Kickstart) 安装选项', debian: 'Debian (Preseed) 安装选项', kali: 'Kali Linux (Preseed) 安装选项', arch: 'Arch Linux (自动安装脚本) 选项' }
+  return map[plan.value.system] || 'Linux 安装选项'
+})
 function fieldLabel(key, fallback) {
-  if (key === 'disk') return isUbuntu.value ? '目标磁盘路径 / 序列号' : '目标磁盘编号'
+  if (key === 'disk') return isLinux.value ? '目标磁盘路径 / 序列号' : '目标磁盘编号'
   return fallback
 }
 function example(key) {
-  if (key === 'name') return isUbuntu.value ? '例如：财务部 Ubuntu 24.04 标准安装' : '例如：研发部 Windows Server 2022 标准安装'
-  if (key === 'iso_name') return isUbuntu.value ? '例如：ubuntu-24.04.4-live-server-amd64.iso' : '例如：windows_server_2022_x64.iso'
-  if (key === 'hostname') return isUbuntu.value ? '例如：ubuntu-01' : '例如：win-01（最多 15 字符）'
-  if (key === 'username') return isUbuntu.value ? '例如：admin 或 zhou' : '例如：zhou 或 administrator'
-  if (key === 'install_password') return isUbuntu.value ? '例如：长度至少 8 位的登录密码' : 'Windows Server 需含大小写+数字，至少 8 位'
-  if (key === 'disk') return isUbuntu.value ? '例如：/dev/sda 或磁盘序列号' : '例如：0'
+  if (key === 'name') {
+    const map = { ubuntu: '例如：财务部 Ubuntu 24.04 标准安装', centos: '例如：CentOS Stream 9 标准服务器', debian: '例如：Debian 12 最小化部署', kali: '例如：Kali Linux 标准渗透工作站', arch: '例如：Arch Linux 基础环境' }
+    return map[plan.value.system] || '例如：研发部 Windows Server 2022 标准安装'
+  }
+  if (key === 'iso_name') {
+    const map = { ubuntu: '例如：ubuntu-24.04.4-live-server-amd64.iso', centos: '例如：CentOS-Stream-9-latest-x86_64-dvd1.iso', debian: '例如：debian-12.10.0-amd64-netinst.iso', kali: '例如：kali-linux-2025.1-installer-amd64.iso', arch: '例如：archlinux-2025.03.01-x86_64.iso' }
+    return map[plan.value.system] || '例如：windows_server_2022_x64.iso'
+  }
+  if (key === 'hostname') return isLinux.value ? '例如：linux-01' : '例如：win-01（最多 15 字符）'
+  if (key === 'username') return isLinux.value ? '例如：admin 或 zhou' : '例如：zhou 或 administrator'
+  if (key === 'install_password') return isLinux.value ? '例如：长度至少 8 位的登录密码' : 'Windows Server 需含大小写+数字，至少 8 位'
+  if (key === 'disk') return isLinux.value ? (isUbuntu.value ? '例如：/dev/sda 或磁盘序列号' : '例如：/dev/sda 或 /dev/nvme0n1') : '例如：0'
   return examples[key] || '请选择适用选项'
 }
 
 const winHostPreview = computed(() => {
-  if (isUbuntu.value) return ''
+  if (isLinux.value) return ''
   const m = plan.value.computer_name_mode || 'manual'
   const prefix = (plan.value.computer_name_prefix || '').trim().toUpperCase()
   if (m === 'manual') return (plan.value.hostname || '').trim()
@@ -146,7 +172,7 @@ const rules = computed(() => editor.value?.rules || {
   computer_name_max: 15, random_prefix_max: 9, time_prefix_max: 3, first_logon_max: 259,
 })
 const winHostTooLong = computed(() => {
-  if (isUbuntu.value) return false
+  if (isLinux.value) return false
   const m = plan.value.computer_name_mode || 'manual'
   const prefix = (plan.value.computer_name_prefix || '').trim()
   if (m === 'manual') return (plan.value.hostname || '').trim().length > rules.value.computer_name_max
@@ -157,14 +183,13 @@ const winHostTooLong = computed(() => {
 })
 
 function isRequired(key) {
-  if (['system','firmware','username','disk_mode'].includes(key)) return true
+  if (['system','firmware','username','disk'].includes(key)) return true
   if (key === 'install_password') return !planId.value
-  if (key === 'hostname') return isUbuntu.value || (plan.value.computer_name_mode || 'manual') === 'manual'
-  if (key === 'disk') return plan.value.disk_mode === 'wipe'
+  if (key === 'hostname') return isLinux.value || (plan.value.computer_name_mode || 'manual') === 'manual'
   if (['ubuntu_network_interface','ubuntu_static_address','ubuntu_gateway','ubuntu_dns'].includes(key)) return plan.value.ubuntu_network_mode === 'static'
   if (['windows_static_address','windows_gateway','windows_dns'].includes(key)) return plan.value.windows_network_mode === 'static'
   if (key === 'mirror_custom') return plan.value.mirror === 'custom'
-  if (key === 'computer_name_prefix') return !isUbuntu.value && ['random','time'].includes(plan.value.computer_name_mode)
+  if (key === 'computer_name_prefix') return !isLinux.value && ['random','time'].includes(plan.value.computer_name_mode)
   if (key === 'windows_edition') return plan.value.windows_product_key_preset === 'auto'
   if (key === 'windows_product_key') return plan.value.windows_product_key_preset === 'custom'
   if (['domain_name','domain_user'].includes(key)) return !!plan.value.join_domain
@@ -174,23 +199,25 @@ function isRequired(key) {
 
 function visible(key) {
   if (key === 'install_password') return true
-  if (key === 'hostname') return isUbuntu.value || (plan.value.computer_name_mode || 'manual') === 'manual'
-  if (key === 'disk_match' || key === 'storage_layout' || ['root_gb','home_gb','swap_gb'].includes(key)) return isUbuntu.value && (key === 'disk_match' || key === 'storage_layout' || plan.value.storage_layout === 'custom') && plan.value.disk_mode === 'wipe'
+  if (key === 'hostname') return isLinux.value || (plan.value.computer_name_mode || 'manual') === 'manual'
+  if (key === 'ubuntu_version' || key === 'ubuntu_source') return isUbuntu.value
+  if (key === 'disk_match') return isUbuntu.value
+  if (key === 'storage_layout') return isLinux.value && plan.value.system !== 'arch'
+  if (['root_gb','home_gb','swap_gb'].includes(key)) return isLinux.value && ['ubuntu','centos'].includes(plan.value.system) && plan.value.storage_layout === 'custom'
   if (['efi_mb','msr_mb','system_mb','recovery_mb','windows_gb'].includes(key)) {
-    if (plan.value.disk_mode !== 'wipe') return false
-    if (key === 'efi_mb') return plan.value.firmware === 'uefi' && (!isUbuntu.value || plan.value.storage_layout === 'custom')
-    if (isUbuntu.value) return false
+    if (key === 'efi_mb') return plan.value.firmware === 'uefi' && (!isLinux.value || plan.value.system === 'arch' || plan.value.storage_layout === 'custom')
+    if (isLinux.value) return false
     if (key === 'system_mb') return plan.value.firmware === 'bios'
     return plan.value.firmware === 'uefi' || key === 'windows_gb'
   }
-  if (key === 'disk') return plan.value.disk_mode === 'wipe'
+  if (key === 'disk') return true
   if (['ubuntu_network_interface','ubuntu_static_address','ubuntu_gateway','ubuntu_dns'].includes(key)) return plan.value.ubuntu_network_mode === 'static'
   if (['windows_static_address','windows_gateway','windows_dns'].includes(key)) return plan.value.windows_network_mode === 'static'
   if (key === 'mirror_custom') return plan.value.mirror === 'custom'
   if (key === 'windows_edition') return plan.value.windows_product_key_preset === 'auto'
   if (key === 'windows_image_name') return plan.value.windows_image_mode === 'name'
   if (key === 'image_index') return plan.value.windows_image_mode === 'index'
-  if (key === 'computer_name_prefix') return !isUbuntu.value && ['random','time'].includes(plan.value.computer_name_mode)
+  if (key === 'computer_name_prefix') return !isLinux.value && ['random','time'].includes(plan.value.computer_name_mode)
   if (key === 'windows_product_key') return plan.value.windows_product_key_preset === 'custom'
   if (['domain_name','domain_user','domain_password','domain_ou'].includes(key)) return plan.value.join_domain
   if (key === 'windows_taskbar_align' || key === 'windows_start_layout') return plan.value.system === 'windows11'
@@ -205,8 +232,8 @@ async function open(id = null) {
     if (!Array.isArray(plan.value.windows_driver_ids)) plan.value.windows_driver_ids = []
     if (!plan.value.windows_network_mode) plan.value.windows_network_mode = 'dhcp'
     plan.value.install_password = ''
-    plan.value.ubuntu_timezone = plan.value.system === 'ubuntu' ? plan.value.timezone || 'Asia/Shanghai' : 'Asia/Shanghai'
-    plan.value.windows_timezone = plan.value.system !== 'ubuntu' ? plan.value.timezone || 'China Standard Time' : 'China Standard Time'
+    plan.value.ubuntu_timezone = isLinux.value ? plan.value.timezone || 'Asia/Shanghai' : 'Asia/Shanghai'
+    plan.value.windows_timezone = !isLinux.value ? plan.value.timezone || 'China Standard Time' : 'China Standard Time'
     plan.value.packages_custom = (plan.value.packages || []).filter(x => !editor.value.common_packages.includes(x)).join(',')
     name.value = editor.value.name
     planId.value = id
@@ -218,7 +245,7 @@ async function open(id = null) {
 function list() { mode.value = 'list'; preview.value = null; loadList() }
 async function save() {
   if (!name.value.trim()) return Message.warning('请填写方案名称')
-  if (!isUbuntu.value) {
+  if (!isLinux.value) {
     const m = plan.value.computer_name_mode || 'manual'
     const host = (plan.value.hostname || '').trim()
     const prefix = (plan.value.computer_name_prefix || '').trim()
@@ -238,8 +265,8 @@ async function save() {
   try {
     const body = { ...plan.value, name: name.value, plan_id: planId.value,
       ubuntu_efi_mb: plan.value.efi_mb,
-      ubuntu_timezone: isUbuntu.value ? plan.value.ubuntu_timezone : 'Asia/Shanghai',
-      windows_timezone: !isUbuntu.value ? plan.value.windows_timezone : 'China Standard Time' }
+      ubuntu_timezone: isLinux.value ? plan.value.ubuntu_timezone : 'Asia/Shanghai',
+      windows_timezone: !isLinux.value ? plan.value.windows_timezone : 'China Standard Time' }
     for (const key of ['windows_hide_online','windows_hide_wifi','windows_auto_logon','windows_disable_ipv6','join_domain','ubuntu_ssh_install','ubuntu_source_enabled','ubuntu_security_mirror','ubuntu_proposed','ubuntu_disable_ipv6']) body[key] = body[key] ? 'on' : ''
     const result = await props.api('/api/plans', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body) })
     Message.success(`已保存版本 ${result.version_id}`)
@@ -268,8 +295,10 @@ function confirmRemove(kind, row) {
 watch(() => props.startNew, value => { if (value) open(); else list() })
 watch(() => plan.value.system, (value, old) => {
   if (!old) return
-  if (value === 'ubuntu' && plan.value.username === 'administrator') plan.value.username = 'admin'
-  if (value !== 'ubuntu' && plan.value.username === 'admin') plan.value.username = 'administrator'
+  const linuxList = ['ubuntu', 'centos', 'debian', 'kali', 'arch']
+  if (linuxList.includes(value) && plan.value.username === 'administrator') plan.value.username = 'admin'
+  if (!linuxList.includes(value) && plan.value.username === 'admin') plan.value.username = 'administrator'
+  if (value !== 'ubuntu') plan.value.disk_match = 'path'
 })
 onMounted(() => props.startId ? open(props.startId) : props.startNew ? open() : loadList())
 </script>
@@ -288,7 +317,6 @@ onMounted(() => props.startId ? open(props.startId) : props.startNew ? open() : 
   <div v-else-if="editor">
     <div class="section-bar"><a-button @click="list">返回列表</a-button></div>
     <a-form layout="vertical" @submit.prevent="save">
-    <a-alert v-if="plan.disk_mode==='interactive'" type="warning" style="margin-top:16px">人工选盘会在安装过程中停留，无法完全无人值守。</a-alert>
     <div class="panel"><h2>基本信息</h2><div class="plan-grid"><a-form-item label="方案名称" required><a-input v-model="name" maxlength="100" :placeholder="example('name')"/></a-form-item>
       <template v-for="[key,label,type] in common" :key="key"><a-form-item :label="label" :required="isRequired(key)" v-if="visible(key)">
         <a-select v-if="type==='select'" v-model="plan[key]" :placeholder="example(key)"><a-option v-for="[value,text] in selectFields[key]" :key="value" :value="value">{{text}}</a-option></a-select>
@@ -297,24 +325,30 @@ onMounted(() => props.startId ? open(props.startId) : props.startNew ? open() : 
         <a-input v-else v-model="plan[key]" :placeholder="example(key)"/>
       </a-form-item></template></div>
     </div>
-    <div class="panel"><h2>磁盘与分区</h2><a-alert type="warning">{{ isUbuntu ? '自动清盘前请核对目标设备上的磁盘路径或序列号，错误选择会清除数据。' : '自动清盘前请核对目标设备上的磁盘编号（例如 0），错误选择会清除数据。' }}</a-alert><div class="plan-grid" style="margin-top:20px">
+    <div class="panel"><h2>磁盘与分区</h2><a-alert type="warning">{{ isLinux ? '自动清盘前请核对目标设备上的磁盘路径或序列号，错误选择会清除数据。' : '自动清盘前请核对目标设备上的磁盘编号（例如 0），错误选择会清除数据。' }}</a-alert><div class="plan-grid" style="margin-top:20px">
       <template v-for="[key,label,type] in disk" :key="key"><a-form-item :label="fieldLabel(key, label)" :required="isRequired(key)" v-if="visible(key)">
         <a-select v-if="type==='select'" v-model="plan[key]" :placeholder="example(key)"><a-option v-for="[value,text] in selectFields[key]" :key="value" :value="value">{{text}}</a-option></a-select>
         <a-input-number v-else-if="type==='number'" v-model="plan[key]" :min="0" :placeholder="example(key)"/>
         <a-input v-else v-model="plan[key]" :placeholder="example(key)"/>
       </a-form-item></template></div>
-      <a-alert v-if="!isUbuntu && plan.disk_mode==='wipe' && plan.firmware==='uefi' && (!plan.recovery_mb || Number(plan.recovery_mb)===0)" type="info" style="margin-top:12px">当前未填写恢复分区（留空或为 0），部署时将<strong>不创建</strong>恢复分区，仅创建 EFI + MSR + Windows 分区；如需恢复分区，请填写 500–4096 MB。</a-alert>
+      <a-alert v-if="!isLinux && plan.firmware==='uefi' && (!plan.recovery_mb || Number(plan.recovery_mb)===0)" type="info" style="margin-top:12px">当前未填写恢复分区（留空或为 0），部署时将<strong>不创建</strong>恢复分区，仅创建 EFI + MSR + Windows 分区；如需恢复分区，请填写 500–4096 MB。</a-alert>
     </div>
-    <div v-if="isUbuntu" class="panel"><h2>Ubuntu 安装选项</h2><div class="plan-grid">
+    <div v-if="isLinux" class="panel"><h2>{{ linuxPanelTitle }}</h2>
+      <a-alert v-if="plan.system==='arch'" type="warning" style="margin-bottom:16px">Arch Linux 无人值守安装需目标机联网访问镜像源（<code>pacstrap</code> 在线拉取基础系统包），请确保装机网段可访问所选镜像站或内网源。</a-alert>
+      <div class="plan-grid">
       <template v-for="[key,label,type] in ubuntu" :key="key"><a-form-item :label="label" :required="isRequired(key)" v-if="visible(key)">
-        <a-select v-if="type==='select'" v-model="plan[key]" :placeholder="example(key)"><a-option v-for="[value,text] in selectFields[key]" :key="value" :value="value">{{text}}</a-option></a-select>
+        <a-select v-if="type==='select'" v-model="plan[key]" :placeholder="example(key)"><a-option v-for="[value,text] in (key==='mirror' ? (linuxSystemMirrors[plan.system] || selectFields.mirror) : selectFields[key])" :key="value" :value="value">{{text}}</a-option></a-select>
         <a-textarea v-else-if="type==='textarea'" v-model="plan[key]" :placeholder="example(key)" :auto-size="{minRows:2,maxRows:5}"/>
         <a-input-password v-else-if="type==='password'" v-model="plan[key]" :placeholder="planId?'留空保留原密码':example(key)"/>
         <a-input v-else v-model="plan[key]" :placeholder="example(key)"/>
       </a-form-item></template></div>
-      <a-space wrap><a-checkbox v-model="plan.ubuntu_source_enabled">启用源码源</a-checkbox><a-checkbox v-model="plan.ubuntu_security_mirror">安全更新使用镜像</a-checkbox><a-checkbox v-model="plan.ubuntu_proposed">启用 proposed</a-checkbox><a-checkbox v-model="plan.ubuntu_ssh_install">安装 OpenSSH Server</a-checkbox><a-checkbox v-model="plan.ubuntu_disable_ipv6">关闭 IPv6（仅 Netplan）</a-checkbox></a-space>
+      <a-space wrap>
+        <template v-if="isUbuntu"><a-checkbox v-model="plan.ubuntu_source_enabled">启用源码源</a-checkbox><a-checkbox v-model="plan.ubuntu_security_mirror">安全更新使用镜像</a-checkbox><a-checkbox v-model="plan.ubuntu_proposed">启用 proposed</a-checkbox></template>
+        <a-checkbox v-model="plan.ubuntu_ssh_install">安装 OpenSSH Server</a-checkbox>
+        <a-checkbox v-model="plan.ubuntu_disable_ipv6">关闭 IPv6</a-checkbox>
+      </a-space>
       <h3>首次开机可选软件</h3><a-checkbox-group v-model="plan.packages"><a-space wrap><a-checkbox v-for="item in commonPackages" :key="item" :value="item">{{item}}</a-checkbox></a-space></a-checkbox-group>
-      <p class="hint">可选软件在首次开机联网后尝试安装；离线时跳过。</p>
+      <p class="hint">Ubuntu 在首次开机联网后安装（离线跳过）；CentOS / Debian / Kali / Arch 在安装阶段直接安装。</p>
     </div>
     <div v-else class="panel"><h2>Windows 安装选项</h2>
       <a-alert v-if="winHostTooLong" type="error" style="margin-bottom:16px">计算机名超长！Windows NetBIOS 名称最多 15 个字符（完全手动最多 15 字符；前缀+随机前缀最多 9 字符；前缀+时间+随机前缀最多 3 字符）。</a-alert>

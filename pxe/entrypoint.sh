@@ -58,11 +58,6 @@ cp /srv/tftp/ipxe.efi /run/pxe/ipxe.efi
 cp /srv/tftp/shimx64.efi /run/pxe/shimx64.efi
 cp /srv/tftp/mmx64.efi /run/pxe/mmx64.efi
 cp /srv/tftp/grubx64.efi /run/pxe/grubx64.efi
-mkdir -p /control/tftp-win/Boot /control/tftp-win/EFI/Microsoft/Boot /control/tftp-win/sources
-ln -sfn /control/tftp-win/Boot /run/pxe/Boot
-ln -sfn /control/tftp-win/Boot /run/pxe/boot
-ln -sfn /control/tftp-win/EFI /run/pxe/EFI
-ln -sfn /control/tftp-win/sources /run/pxe/sources
 dnsmasq --test --conf-file=/run/pxe/dnsmasq.conf
 if [ "${PXE_VALIDATE_ONLY:-0}" = "1" ]; then
   echo 'ProxyDHCP 配置校验通过；未启动服务。'

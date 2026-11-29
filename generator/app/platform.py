@@ -7,6 +7,7 @@ import binascii
 import hashlib
 import hmac
 import io
+import ipaddress
 import json
 import os
 import psutil
@@ -22,7 +23,7 @@ from urllib.parse import quote, unquote, urlparse
 
 import yaml
 from fastapi import APIRouter, File, Header, HTTPException, Request, UploadFile
-from fastapi.responses import PlainTextResponse, Response
+from fastapi.responses import FileResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field
 
 from . import renderers, store
@@ -33,12 +34,18 @@ IMAGES = DATA / "images"
 LINUX = DATA / "linux"
 WINPE = DATA / "winpe"
 DRIVERS = DATA / "drivers"
-TFTP_WIN = DATA / "tftp-win"
+DRIVER_CACHE = DRIVERS / ".cache"
+ACCESS_DIR = DATA / ".access"
 POOLS = DATA / "pools"
 WIM_SHARE = DATA / "wim-share"
 HOST_ROOT = Path("/host-root")
+MOK_KEY = Path("/mok/ppp-mok.key")
+MOK_CERT = Path("/mok/ppp-mok.crt")
 CONTROL = DATA / "pxe-control"
 STATUS = DATA / "pxe-status"
+CHUNK_MAX_AGE_SECONDS = 3600
+LINUX_KINDS = ("ubuntu", "centos", "debian", "kali", "arch", "deepin", "uos")
+AUTO_LINUX_KINDS = ("ubuntu", "centos", "debian", "kali", "arch")
 MAC_RE = re.compile(r"^[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}$")
 UBUNTU_ISO_RE = re.compile(r"ubuntu[-_]\d{2}\.\d{2}.*live-server", re.I)
 MAX_IMAGE_BYTES = 20 * 1024**3
@@ -63,7 +70,7 @@ _INF_DISPLAY_GUIDS = {"{4d36e968-e325-11ce-bfc1-08002be10318}"}
 
 
 def init() -> None:
-    for folder in (DATA, IMAGES, LINUX, WINPE, DRIVERS, TFTP_WIN, POOLS, WIM_SHARE):
+    for folder in (DATA, IMAGES, LINUX, WINPE, DRIVERS, DRIVER_CACHE, ACCESS_DIR, POOLS, WIM_SHARE):
         folder.mkdir(parents=True, exist_ok=True)
     with store.connect() as db:
         db.execute("""CREATE TABLE IF NOT EXISTS pxe_images (
@@ -79,6 +86,8 @@ def init() -> None:
             db.execute("ALTER TABLE pxe_images ADD COLUMN wim_indexes TEXT")
         if "storage_pool_id" not in img_cols:
             db.execute("ALTER TABLE pxe_images ADD COLUMN storage_pool_id INTEGER NOT NULL DEFAULT 0")
+        if "boot_mode" not in img_cols:
+            db.execute("ALTER TABLE pxe_images ADD COLUMN boot_mode TEXT")
         db.execute("""CREATE TABLE IF NOT EXISTS pxe_storage_pools (
             id INTEGER PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL,
             target TEXT NOT NULL, username TEXT NOT NULL DEFAULT '',
@@ -127,14 +136,19 @@ def init() -> None:
             graphics_count INTEGER NOT NULL DEFAULT 0, other_count INTEGER NOT NULL DEFAULT 0,
             enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL)""")
         db.execute("CREATE TABLE IF NOT EXISTS pxe_auth (id INTEGER PRIMARY KEY CHECK(id=1), password_hash TEXT NOT NULL)")
-        if "enabled" not in {row[1] for row in db.execute("PRAGMA table_info(pxe_auth)")}:
+        pxe_auth_cols = {row[1] for row in db.execute("PRAGMA table_info(pxe_auth)")}
+        if "enabled" not in pxe_auth_cols:
             db.execute("ALTER TABLE pxe_auth ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1")
+        if "grub_hash" not in pxe_auth_cols:
+            db.execute("ALTER TABLE pxe_auth ADD COLUMN grub_hash TEXT")
         db.execute("""CREATE TABLE IF NOT EXISTS pxe_login_attempts (
             address TEXT NOT NULL, created_at INTEGER NOT NULL)""")
         db.execute("""CREATE TABLE IF NOT EXISTS pxe_pending_targets (
             mac TEXT PRIMARY KEY, entry TEXT NOT NULL, expires_at REAL NOT NULL)""")
     _remount_all_pools()
     _sync_wim_share()
+    _sync_access_whitelist()
+    _cleanup_stale_chunk_uploads()
     _purge_expired_logs()
     try:
         store.backup_db()
@@ -142,7 +156,10 @@ def init() -> None:
         pass
 
 
-_FORBIDDEN_LOCAL_PREFIXES = ("/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/proc", "/sys", "/dev", "/boot", "/root", "/run", "/var/lib/docker")
+_FORBIDDEN_LOCAL_PREFIXES = (
+    "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/proc", "/sys",
+    "/dev", "/boot", "/root", "/run", "/var/lib/docker", "/opt/ppp",
+)
 
 
 def _pool_mountpoint(pool_id: int) -> Path:
@@ -170,7 +187,17 @@ def _validate_storage_target(kind: str, target: str) -> str:
             raise HTTPException(422, "本地存储路径必须是合法的宿主机绝对路径，例如 /mnt/disk2/ppp")
         norm = "/" + "/".join(p for p in Path(clean).parts if p != "/")
         if norm == "/" or any(norm == p or norm.startswith(p + "/") for p in _FORBIDDEN_LOCAL_PREFIXES):
-            raise HTTPException(422, "不能将系统关键目录作为存储池")
+            raise HTTPException(422, "不能将系统关键目录或平台自身目录作为存储池")
+        if HOST_ROOT.is_dir():
+            host_base = HOST_ROOT.resolve()
+            resolved = (host_base / norm.lstrip("/")).resolve()
+            try:
+                rel = resolved.relative_to(host_base)
+            except ValueError:
+                raise HTTPException(422, "本地存储路径包含指向受限位置的符号链接")
+            real_norm = "/" + rel.as_posix().lstrip("/")
+            if real_norm == "/" or any(real_norm == p or real_norm.startswith(p + "/") for p in _FORBIDDEN_LOCAL_PREFIXES):
+                raise HTTPException(422, "本地存储路径解析后指向系统关键目录或平台自身目录")
         return norm
     if kind == "smb":
         if not re.fullmatch(r"//[^/\s]+/[^\s]+", clean):
@@ -425,10 +452,104 @@ def _purge_expired_logs(days: int | None = None) -> dict[str, int]:
     return {"task_logs": c_logs, "tasks": c_tasks, "events": c_events, "audit": c_audit}
 
 
+def _parse_allowed_cidrs(raw: str | list[str]) -> list[str]:
+    items = raw if isinstance(raw, list) else re.split(r"[\s,;]+", str(raw or ""))
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        text = str(item).strip()
+        if not text:
+            continue
+        try:
+            net = ipaddress.ip_network(text, strict=False)
+        except ValueError as exc:
+            raise HTTPException(422, f"白名单网段格式无效：{text}（示例：192.168.1.0/24 或 10.0.0.5）") from exc
+        norm = str(net)
+        if norm not in seen:
+            seen.add(norm)
+            result.append(norm)
+    return result
+
+
+def _get_allowed_cidrs() -> list[str]:
+    try:
+        with store.connect() as db:
+            row = db.execute("SELECT value FROM pxe_settings WHERE key='allowed_cidrs'").fetchone()
+        if row and row["value"]:
+            data = json.loads(row["value"])
+            if isinstance(data, list):
+                return [str(x) for x in data if isinstance(x, str) and x.strip()]
+    except Exception:
+        pass
+    return []
+
+
+def _atomic_write_text(dest: Path, content: str) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f".{dest.name}.{secrets.token_hex(6)}.tmp")
+    try:
+        tmp.write_text(content, encoding="utf-8")
+        os.chmod(tmp, 0o644)
+        tmp.replace(dest)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _sync_access_whitelist(cidrs: list[str] | None = None) -> list[str]:
+    """Write live Nginx, Samba & NFS IP whitelist include files from Web settings."""
+    active = _get_allowed_cidrs() if cidrs is None else list(cidrs)
+    if active:
+        nginx_lines = ["# Managed by PxeHub Web settings", "allow 127.0.0.1;", "allow ::1;"]
+        nginx_lines.extend(f"allow {c};" for c in active)
+        nginx_lines.append("deny all;")
+        nginx_conf = "\n".join(nginx_lines) + "\n"
+        smb_conf = (
+            "# Managed by PxeHub Web settings\n"
+            f"  hosts allow = 127.0.0.1 ::1 {' '.join(active)}\n"
+            "  hosts deny = 0.0.0.0/0\n"
+        )
+        nfs_clients = ", ".join(["127.0.0.1", "::1", *active])
+    else:
+        nginx_conf = "# Managed by PxeHub Web settings (no IP restriction)\n"
+        smb_conf = "# Managed by PxeHub Web settings (no IP restriction)\n"
+        nfs_clients = "*"
+    nfs_conf = f"# Managed by PxeHub Web settings\nCLIENT {{\n  Clients = {nfs_clients};\n  Access_Type = RO;\n}}\n"
+    _atomic_write_text(ACCESS_DIR / "nginx-allow.conf", nginx_conf)
+    _atomic_write_text(ACCESS_DIR / "smb-allow.conf", smb_conf)
+    _atomic_write_text(ACCESS_DIR / "nfs-allow.conf", nfs_conf)
+    return active
+
+
+def _cleanup_stale_chunk_uploads(max_age_seconds: int = CHUNK_MAX_AGE_SECONDS) -> int:
+    """Remove abandoned chunked upload temp files older than max_age_seconds."""
+    now = time.time()
+    removed = 0
+    dirs = [IMAGES]
+    if POOLS.is_dir():
+        for pool_dir in POOLS.iterdir():
+            img_dir = pool_dir / "images"
+            if img_dir.is_dir():
+                dirs.append(img_dir)
+    for img_dir in dirs:
+        if not img_dir.is_dir():
+            continue
+        for item in list(img_dir.glob(".chunk-*")):
+            if not item.is_file():
+                continue
+            try:
+                if now - item.stat().st_mtime >= max_age_seconds:
+                    item.unlink(missing_ok=True)
+                    removed += 1
+            except OSError:
+                pass
+    return removed
+
+
 def _maybe_purge_logs() -> None:
     if time.time() - _last_purge_at >= 3600:
         try:
             _purge_expired_logs()
+            _cleanup_stale_chunk_uploads()
             store.backup_db()
         except Exception:
             pass
@@ -503,6 +624,12 @@ def _check_win_deploy(task_id: int, expires: int, token: str) -> None:
         raise HTTPException(403, "部署链接无效")
 
 
+def _grub_pbkdf2_hash(password: str) -> str:
+    salt = secrets.token_bytes(64)
+    dk = hashlib.pbkdf2_hmac("sha512", password.encode("utf-8"), salt, 10000)
+    return f"grub.pbkdf2.sha512.10000.{salt.hex()}.{dk.hex()}"
+
+
 def _boot_auth_state() -> tuple[bool, str | None]:
     with store.connect() as db:
         row = db.execute("SELECT password_hash,enabled FROM pxe_auth WHERE id=1").fetchone()
@@ -510,6 +637,14 @@ def _boot_auth_state() -> tuple[bool, str | None]:
         return False, None
     pw = row["password_hash"] or None
     return bool(row["enabled"]) and bool(pw), pw
+
+
+def _boot_grub_hash() -> str | None:
+    with store.connect() as db:
+        row = db.execute("SELECT grub_hash FROM pxe_auth WHERE id=1").fetchone()
+    if not row or not row["grub_hash"]:
+        return None
+    return str(row["grub_hash"])
 
 
 def _boot_password_hash() -> str | None:
@@ -579,21 +714,28 @@ def _image_rows() -> list[dict]:
     with store.connect() as db:
         pool_names = {0: "默认本地存储", **{int(r["id"]): r["name"] for r in db.execute("SELECT id,name FROM pxe_storage_pools")}}
         rows = [dict(x) for x in db.execute(
-            "SELECT id,name,kind,path,sha256,size,kernel_path,initrd_path,boot_dir,wim_path,wim_indexes,COALESCE(storage_pool_id,0) AS storage_pool_id,created_at FROM pxe_images ORDER BY id DESC")]
-        for row in rows:
-            row["storage_pool_name"] = pool_names.get(int(row["storage_pool_id"]), "默认本地存储")
-            row["host_path"] = "/opt/ppp/generator/data/platform/" + row["path"]
-            if row["wim_indexes"] is None and row["wim_path"]:
-                detected = _inspect_wim_indexes(DATA / row["wim_path"])
-                row["wim_indexes"] = detected
-                db.execute("UPDATE pxe_images SET wim_indexes=? WHERE id=?", (json.dumps(detected), row["id"]))
-            elif isinstance(row["wim_indexes"], str):
-                try:
-                    row["wim_indexes"] = json.loads(row["wim_indexes"])
-                except ValueError:
-                    row["wim_indexes"] = []
-            else:
+            "SELECT id,name,kind,COALESCE(boot_mode,'') AS boot_mode,path,sha256,size,kernel_path,initrd_path,boot_dir,wim_path,wim_indexes,COALESCE(storage_pool_id,0) AS storage_pool_id,created_at FROM pxe_images ORDER BY id DESC")]
+    to_inspect: list[tuple[dict, Path]] = []
+    for row in rows:
+        row["storage_pool_name"] = pool_names.get(int(row["storage_pool_id"]), "默认本地存储")
+        row["host_path"] = "/opt/ppp/generator/data/platform/" + row["path"]
+        if row["wim_indexes"] is None and row["wim_path"]:
+            to_inspect.append((row, DATA / row["wim_path"]))
+        elif isinstance(row["wim_indexes"], str):
+            try:
+                row["wim_indexes"] = json.loads(row["wim_indexes"])
+            except ValueError:
                 row["wim_indexes"] = []
+        else:
+            row["wim_indexes"] = []
+    if to_inspect:
+        updates = []
+        for row, wim_file in to_inspect:
+            detected = _inspect_wim_indexes(wim_file)
+            row["wim_indexes"] = detected
+            updates.append((json.dumps(detected), row["id"]))
+        with store.connect() as db:
+            db.executemany("UPDATE pxe_images SET wim_indexes=? WHERE id=?", updates)
     return rows
 
 
@@ -603,7 +745,8 @@ def _profile_rows() -> list[dict]:
             p.image_id,p.winpe_image_id,p.version_id,p.enabled,p.firmware,
             COALESCE(p.wim_index,1) AS wim_index,COALESCE(p.disk_number,0) AS disk_number,
             COALESCE(p.windows_gb,0) AS windows_gb,
-            i.name AS image_name,i.kind AS image_kind,w.name AS winpe_name
+            i.name AS image_name,i.kind AS image_kind,COALESCE(i.boot_mode,'') AS image_boot_mode,
+            w.name AS winpe_name
             FROM pxe_profiles p
             JOIN pxe_images i ON i.id=p.image_id
             LEFT JOIN pxe_images w ON w.id=p.winpe_image_id
@@ -637,9 +780,11 @@ def bootstrap(request: Request):
     csrf = _auth(request)
     with store.connect() as db:
         versions = [dict(x) for x in db.execute("""SELECT v.id,v.plan_id,p.name AS plan_name,v.created_at,
+            json_extract(v.data,'$.system') AS system,
             json_extract(v.data,'$.ubuntu_version') AS ubuntu_version
             FROM versions v JOIN plans p ON p.id=v.plan_id
-            WHERE json_extract(p.data,'$.system')='ubuntu' ORDER BY v.id DESC LIMIT 100""")]
+            WHERE json_extract(p.data,'$.system') IN ('ubuntu','centos','debian','kali','arch')
+            ORDER BY v.id DESC LIMIT 200""")]
         win_versions = [dict(x) for x in db.execute("""SELECT v.id,v.plan_id,p.name AS plan_name,v.created_at,
             json_extract(v.data,'$.system') AS system,
             json_extract(v.data,'$.firmware') AS firmware,
@@ -650,13 +795,16 @@ def bootstrap(request: Request):
             WHERE json_extract(p.data,'$.system') IN ('windows10','windows11','windows_server')
             ORDER BY v.id DESC LIMIT 100""")]
     pw_enabled, pw_hash = _boot_auth_state()
+    grub_hash = _boot_grub_hash()
     return {"csrf": csrf, "images": _image_rows(), "profiles": _profile_rows(),
             "drivers": _driver_rows(), "storage_pools": _storage_rows(),
             "versions": versions, "windows_versions": win_versions,
             "public_url": os.environ.get("PXE_PUBLIC_URL", ""),
             "smb_host": _smb_host(),
             "log_retention_days": _get_retention_days(),
-            "pxe_password_set": bool(pw_hash), "pxe_password_enabled": pw_enabled, **_pxe_state()}
+            "allowed_cidrs": _get_allowed_cidrs(),
+            "pxe_password_set": bool(pw_hash), "pxe_password_enabled": pw_enabled,
+            "pxe_grub_auth_ready": bool(grub_hash), **_pxe_state()}
 
 
 @router.get("/api/platform/metrics")
@@ -686,17 +834,44 @@ class PxePassword(BaseModel):
     password: str = Field(min_length=10, max_length=128)
 
 
+class AccessWhitelistInput(BaseModel):
+    cidrs: list[str] | str = Field(default_factory=list)
+
+
+@router.get("/api/platform/access-whitelist")
+def get_access_whitelist(request: Request):
+    _auth(request)
+    return {"cidrs": _get_allowed_cidrs()}
+
+
+@router.post("/api/platform/access-whitelist")
+def set_access_whitelist(request: Request, payload: AccessWhitelistInput, x_csrf_token: str = Header(default="")):
+    _auth(request, x_csrf_token)
+    cidrs = _parse_allowed_cidrs(payload.cidrs)
+    with store.connect() as db:
+        db.execute(
+            "INSERT INTO pxe_settings(key,value) VALUES ('allowed_cidrs',?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (json.dumps(cidrs),),
+        )
+    _sync_access_whitelist(cidrs)
+    store.audit("access_whitelist_update", ",".join(cidrs) or "open")
+    return {"cidrs": cidrs}
+
+
 @router.post("/api/platform/boot-password")
 def set_boot_password(request: Request, payload: PxePassword, x_csrf_token: str = Header(default="")):
     _auth(request, x_csrf_token)
     if any(c in payload.password for c in "\r\n\x00"):
         raise HTTPException(422, "密码不能包含换行或空字符")
     password_hash = store.ph.hash(payload.password)
+    grub_hash = _grub_pbkdf2_hash(payload.password)
     with store.connect() as db:
-        db.execute("INSERT OR REPLACE INTO pxe_auth(id,password_hash,enabled) VALUES (1,?,1)", (password_hash,))
+        db.execute("INSERT OR REPLACE INTO pxe_auth(id,password_hash,enabled,grub_hash) VALUES (1,?,1,?)",
+                   (password_hash, grub_hash))
         db.execute("DELETE FROM pxe_login_attempts")
     store.audit("pxe_password_change", "admin")
-    return {"configured": True, "enabled": True}
+    return {"configured": True, "enabled": True, "grub_auth_ready": True}
 
 
 @router.post("/api/platform/boot-password/switch")
@@ -741,9 +916,13 @@ async def import_image_raw(request: Request, x_file_name: str = Header(default="
                            x_storage_pool: str = Header(default=""),
                            x_csrf_token: str = Header(default="")):
     _auth(request, x_csrf_token)
-    if request.headers.get("content-length", "").isdigit() and int(request.headers["content-length"]) > MAX_IMAGE_BYTES:
+    content_len = int(request.headers["content-length"]) if request.headers.get("content-length", "").isdigit() else 0
+    if content_len > MAX_IMAGE_BYTES:
         raise HTTPException(413, "镜像超过 20 GiB 上限")
     pool_id = int(x_storage_pool) if x_storage_pool.isdigit() else None
+    active_pool = _default_pool_id() if pool_id is None else pool_id
+    if content_len > 0:
+        _check_upload_disk_space(active_pool, Path(unquote(x_file_name)).suffix.lower(), content_len)
     return await _ingest_image(unquote(x_file_name), request.stream(), pool_id=pool_id)
 
 
@@ -752,6 +931,28 @@ class ChunkUploadInit(BaseModel):
     total_size: int
     last_modified: int = 0
     pool_id: int | None = None
+
+
+def _check_upload_disk_space(active_pool: int, ext: str, total_size: int, already_written: int = 0) -> None:
+    if total_size <= 0:
+        return
+    base_dir, _ = _pool_dirs(active_pool)
+    base_dir.mkdir(parents=True, exist_ok=True)
+    free = shutil.disk_usage(base_dir).free
+    required_total = total_size * 2 if ext == ".iso" else total_size
+    required_free = max(0, required_total - max(0, already_written))
+    if free < required_free:
+        need_gib = required_total / (1024 ** 3)
+        avail_gib = (free + max(0, already_written)) / (1024 ** 3)
+        if ext == ".iso":
+            raise HTTPException(
+                422,
+                f"目标存储池剩余空间不足：上传并解压该 ISO 需至少 2 倍体积（约 {need_gib:.1f} GiB），当前可用约 {avail_gib:.1f} GiB，请清理空间或切换/扩容存储池后再上传",
+            )
+        raise HTTPException(
+            422,
+            f"目标存储池剩余空间不足：该镜像需要约 {need_gib:.1f} GiB，当前仅剩约 {avail_gib:.1f} GiB",
+        )
 
 
 def _chunk_upload_paths(active_pool: int, upload_id: str, ext: str) -> tuple[Path, Path]:
@@ -791,6 +992,7 @@ def init_chunk_upload(request: Request, payload: ChunkUploadInit, x_csrf_token: 
             offset = 0
     else:
         part_path.unlink(missing_ok=True)
+    _check_upload_disk_space(active_pool, ext, payload.total_size, already_written=offset)
     meta_path.write_text(json.dumps({
         "filename": original, "ext": ext, "total_size": payload.total_size,
         "pool_id": active_pool, "updated_at": int(time.time()),
@@ -925,6 +1127,115 @@ def _extract_winpe(iso: Path, target: Path, sha: str) -> str | None:
     return None
 
 
+def _sign_kernel_mok(vmlinuz: Path) -> bool:
+    """Sign non-Ubuntu Linux kernel with PxeHub MOK key for UEFI Secure Boot."""
+    if not (vmlinuz.is_file() and MOK_KEY.is_file() and MOK_CERT.is_file() and shutil.which("sbsign")):
+        return False
+    signed = vmlinuz.with_name(f".{vmlinuz.name}.{secrets.token_hex(4)}.signed")
+    try:
+        res = subprocess.run(
+            ["sbsign", "--key", str(MOK_KEY), "--cert", str(MOK_CERT), "--output", str(signed), str(vmlinuz)],
+            capture_output=True, text=True, timeout=60,
+        )
+        if res.returncode == 0 and signed.is_file():
+            signed.replace(vmlinuz)
+            return True
+    finally:
+        signed.unlink(missing_ok=True)
+    return False
+
+
+def _inspect_iso_paths(iso: Path) -> tuple[list[str], dict[str, str]]:
+    """Return (extra_7z_args, {lowercase_posix_path: actual_path}) for an ISO image."""
+    for extra in ([], ["-tudf"]):
+        res = subprocess.run(["7z", "l", "-slt", "-ba", *extra, str(iso)], capture_output=True, text=True, timeout=180)
+        if res.returncode != 0:
+            continue
+        items: dict[str, str] = {}
+        for line in res.stdout.splitlines():
+            if line.startswith("Path = "):
+                actual = line[7:].strip()
+                items.setdefault(actual.replace("\\", "/").lstrip("/").lower(), actual)
+        if items:
+            return extra, items
+    return [], {}
+
+
+def _extract_full_iso(iso: Path, iso_root: Path, extra_args: list[str] | None = None) -> dict[str, Path]:
+    iso_root.mkdir(parents=True, exist_ok=True)
+    if iso.is_file():
+        need = iso.stat().st_size
+        free = shutil.disk_usage(iso_root.parent).free
+        if free < need:
+            raise HTTPException(
+                422,
+                f"存储池剩余空间不足：解压需约 {need / (1024**3):.1f} GiB，当前仅剩 {free / (1024**3):.1f} GiB（请清理空间、扩容或改用 boot.iso）",
+            )
+    res = subprocess.run(["7z", "x", "-y", *(extra_args or []), f"-o{iso_root}", str(iso)],
+                         capture_output=True, text=True, timeout=1800)
+    if res.returncode != 0:
+        detail = next((ln.strip() for ln in reversed((res.stderr or res.stdout or "").splitlines()) if ln.strip()), "")
+        suffix = f"（{detail[:160]}）" if detail else ""
+        raise HTTPException(422, f"解压 ISO 目录失败，请确认镜像完整且存储池空间充足{suffix}")
+    return {p.relative_to(iso_root).as_posix().lower(): p for p in iso_root.rglob("*") if p.is_file()}
+
+
+def _detect_debian_kali_codename(iso: Path, paths: dict[str, str], original: str) -> tuple[str, str]:
+    info_text = original
+    disk_info = paths.get(".disk/info")
+    if disk_info:
+        with tempfile.TemporaryDirectory() as scratch:
+            res = subprocess.run(["7z", "e", "-y", f"-o{scratch}", str(iso), disk_info],
+                                 capture_output=True, text=True, timeout=60)
+            info_file = Path(scratch) / "info"
+            if res.returncode == 0 and info_file.is_file():
+                info_text = info_file.read_text(errors="ignore")
+    low = (info_text + " " + original).lower()
+    if "kali" in low:
+        return "kali", "kali-rolling"
+    for name in ("trixie", "bookworm", "bullseye", "forky", "sid"):
+        if name in low:
+            return "debian", name
+    if re.search(r"\b13(?:\.\d+)?\b", low):
+        return "debian", "trixie"
+    if re.search(r"\b12(?:\.\d+)?\b", low):
+        return "debian", "bookworm"
+    if re.search(r"\b11(?:\.\d+)?\b", low):
+        return "debian", "bullseye"
+    return "debian", "bookworm"
+
+
+def _fetch_debian_kali_netboot(kind: str, codename: str, target: Path) -> None:
+    """Download official Debian/Kali netboot kernel & initrd.gz (supports HTTP preseed & apt repo)."""
+    import urllib.request
+    if kind == "kali":
+        bases = [
+            "https://mirrors.tuna.tsinghua.edu.cn/kali/dists/kali-rolling/main/installer-amd64/current/images/netboot/debian-installer/amd64",
+            "https://http.kali.org/kali/dists/kali-rolling/main/installer-amd64/current/images/netboot/debian-installer/amd64",
+        ]
+    else:
+        bases = [
+            f"https://mirrors.tuna.tsinghua.edu.cn/debian/dists/{codename}/main/installer-amd64/current/images/netboot/debian-installer/amd64",
+            f"https://deb.debian.org/debian/dists/{codename}/main/installer-amd64/current/images/netboot/debian-installer/amd64",
+        ]
+    last_err = ""
+    for base_url in bases:
+        try:
+            for remote_name, local_name in (("linux", "vmlinuz"), ("initrd.gz", "initrd")):
+                dest = target / local_name
+                if dest.is_file() and dest.stat().st_size > 1024 * 1024:
+                    continue
+                req = urllib.request.Request(f"{base_url}/{remote_name}", headers={"User-Agent": "PxeHub/0.0.2"})
+                with urllib.request.urlopen(req, timeout=180) as resp, dest.open("wb") as out:
+                    shutil.copyfileobj(resp, out, 1024 * 1024)
+            return
+        except Exception as exc:
+            last_err = str(exc)
+            for name in ("vmlinuz", "initrd"):
+                (target / name).unlink(missing_ok=True)
+    raise HTTPException(422, f"下载 {kind} ({codename}) netboot 引导文件失败，请检查服务器外网连通性：{last_err[:120]}")
+
+
 async def _extract_ubuntu(final: Path, sha: str, linux_dir: Path | None = None, rel_prefix: str = "") -> tuple[str, str]:
     target = (linux_dir or LINUX) / sha
     target.mkdir(parents=True, exist_ok=True)
@@ -948,6 +1259,153 @@ async def _extract_ubuntu(final: Path, sha: str, linux_dir: Path | None = None, 
     return f"{rel_prefix}linux/{sha}/vmlinuz", f"{rel_prefix}linux/{sha}/initrd"
 
 
+async def _finalize_staged_image(original: str, ext: str, staged: Path, active_pool: int,
+                                 sha: str, size: int, header: bytes) -> dict:
+    """Validate, deduplicate, extract boot assets, and record an uploaded image file."""
+    base_dir, rel_prefix = _pool_dirs(active_pool)
+    img_dir, linux_dir, winpe_dir = base_dir / "images", base_dir / "linux", base_dir / "winpe"
+    for d in (img_dir, linux_dir, winpe_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    final = None
+    try:
+        if size < 10 * 1024 * 1024:
+            raise HTTPException(422, "镜像文件过小")
+        if ext in (".wim", ".esd") and header not in WIM_MAGIC:
+            raise HTTPException(422, "文件头不是有效的 WIM/ESD 镜像")
+        with store.connect() as db:
+            existing = db.execute("SELECT id,kind,path,storage_pool_id FROM pxe_images WHERE sha256=?", (sha,)).fetchone()
+        if existing:
+            return {"id": existing["id"], "sha256": sha, "kind": existing["kind"], "size": size,
+                    "storage_pool_id": existing["storage_pool_id"], "deduplicated": True,
+                    "host_path": f"/opt/ppp/generator/data/platform/{existing['path']}"}
+        kernel = initrd = boot_dir = wim_path = boot_mode = None
+        if ext in (".wim", ".esd"):
+            final = img_dir / f"{sha}{ext}"
+            if final.exists():
+                staged.unlink(missing_ok=True)
+            else:
+                staged.replace(final)
+            rel_img_path = f"{rel_prefix}images/{sha}{ext}"
+            kind = "wim"
+            wim_path = rel_img_path
+        else:
+            extra_args, paths = await asyncio.to_thread(_inspect_iso_paths, staged)
+            has_ubuntu = ("casper/vmlinuz" in paths and "casper/initrd" in paths) or bool(UBUNTU_ISO_RE.search(original))
+            has_winpe = ("sources/boot.wim" in paths and "boot/boot.sdi" in paths and bool({"boot/bcd", "efi/microsoft/boot/bcd"} & paths.keys()))
+            has_anaconda = "images/pxeboot/vmlinuz" in paths and "images/pxeboot/initrd.img" in paths
+            has_arch = "arch/boot/x86_64/vmlinuz-linux" in paths and "arch/boot/x86_64/initramfs-linux.img" in paths
+            live_vmlinuz = next((k for k in sorted(paths) if re.fullmatch(r"live/vmlinuz.*", k) and not k.endswith(".old")), None)
+            live_initrd = next((k for k in sorted(paths) if re.fullmatch(r"live/initrd(?:\.img|\.lz)?.*", k) and not k.endswith(".old")), None)
+            has_live = bool("live/filesystem.squashfs" in paths and live_vmlinuz and live_initrd)
+            has_deb_net = "install.amd/vmlinuz" in paths and ("install.amd/initrd.gz" in paths or "install.amd/gtk/initrd.gz" in paths)
+            low_name = original.lower()
+
+            if has_ubuntu:
+                final = img_dir / f"{sha}{ext}"
+                if final.exists():
+                    staged.unlink(missing_ok=True)
+                else:
+                    staged.replace(final)
+                rel_img_path = f"{rel_prefix}images/{sha}{ext}"
+                kind = "ubuntu"
+                boot_mode = "ubuntu"
+                kernel, initrd = await _extract_ubuntu(final, sha, linux_dir=linux_dir, rel_prefix=rel_prefix)
+            elif has_winpe:
+                # Windows ISO / WinPE ISO: extract boot files & ISO tree directly from staged,
+                # then let finally remove staged so we never store a redundant second copy of the .iso.
+                try:
+                    extracted_wim = await asyncio.to_thread(_extract_winpe, staged, winpe_dir / sha, sha)
+                    wim_path = f"{rel_prefix}{extracted_wim}" if extracted_wim else None
+                except Exception:
+                    shutil.rmtree(winpe_dir / sha, ignore_errors=True)
+                    raise
+                kind = "windows_iso" if wim_path else "winpe"
+                boot_dir = f"{rel_prefix}winpe/{sha}"
+                rel_img_path = boot_dir
+            elif has_anaconda or has_arch or has_live:
+                target = linux_dir / sha
+                iso_root = target / "iso"
+                try:
+                    extracted = await asyncio.to_thread(_extract_full_iso, staged, iso_root, extra_args)
+                    if has_anaconda:
+                        k_rel, i_rel = "images/pxeboot/vmlinuz", "images/pxeboot/initrd.img"
+                        kind = "uos" if ("uos" in low_name or "uniontech" in low_name) else "centos"
+                        boot_mode = "anaconda"
+                    elif has_arch:
+                        k_rel, i_rel = "arch/boot/x86_64/vmlinuz-linux", "arch/boot/x86_64/initramfs-linux.img"
+                        kind = "arch"
+                        boot_mode = "arch"
+                    else:
+                        k_rel, i_rel = live_vmlinuz, live_initrd
+                        kind = (
+                            "uos" if ("uos" in low_name or "uniontech" in low_name)
+                            else "deepin" if "deepin" in low_name
+                            else "kali" if "kali" in low_name
+                            else "debian"
+                        )
+                        boot_mode = "live_nfs"
+                    _link_or_copy(extracted[k_rel], target / "vmlinuz")
+                    _link_or_copy(extracted[i_rel], target / "initrd")
+                    await asyncio.to_thread(_sign_kernel_mok, target / "vmlinuz")
+                except Exception:
+                    shutil.rmtree(target, ignore_errors=True)
+                    raise
+                kernel = f"{rel_prefix}linux/{sha}/vmlinuz"
+                initrd = f"{rel_prefix}linux/{sha}/initrd"
+                rel_img_path = f"{rel_prefix}linux/{sha}/iso"
+            elif has_deb_net:
+                target = linux_dir / sha
+                target.mkdir(parents=True, exist_ok=True)
+                try:
+                    kind, codename = await asyncio.to_thread(_detect_debian_kali_codename, staged, paths, original)
+                    boot_mode = "netboot"
+                    await asyncio.to_thread(_fetch_debian_kali_netboot, kind, codename, target)
+                    await asyncio.to_thread(_sign_kernel_mok, target / "vmlinuz")
+                except Exception:
+                    shutil.rmtree(target, ignore_errors=True)
+                    raise
+                kernel = f"{rel_prefix}linux/{sha}/vmlinuz"
+                initrd = f"{rel_prefix}linux/{sha}/initrd"
+                rel_img_path = f"{rel_prefix}linux/{sha}"
+            else:
+                raise HTTPException(422, "无法识别该 ISO：支持 Ubuntu、CentOS 9+、Debian、Kali、Arch、Deepin、统信 UOS、Windows 与 WinPE ISO")
+        wim_indexes = None
+        if wim_path:
+            wim_indexes = json.dumps(await asyncio.to_thread(_inspect_wim_indexes, DATA / wim_path))
+        deduplicated = False
+        with store.connect() as db:
+            existing = db.execute("SELECT id,kind,path,storage_pool_id FROM pxe_images WHERE sha256=?", (sha,)).fetchone()
+            if existing:
+                image_id = existing["id"]
+                kind = existing["kind"]
+                rel_img_path = existing["path"]
+                active_pool = existing["storage_pool_id"]
+                deduplicated = True
+            else:
+                cur = db.execute("""INSERT INTO pxe_images(name,kind,boot_mode,path,sha256,size,kernel_path,initrd_path,boot_dir,wim_path,wim_indexes,storage_pool_id,created_at)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""", (original, kind, boot_mode, rel_img_path, sha, size, kernel, initrd,
+                                                          boot_dir, wim_path, wim_indexes, active_pool, int(time.time())))
+                image_id = cur.lastrowid
+        final = None
+        _sync_wim_share()
+        if not deduplicated:
+            store.audit("pxe_import_image", f"image={image_id} kind={kind} pool={active_pool} sha256={sha}")
+        return {"id": image_id, "sha256": sha, "kind": kind, "size": size, "storage_pool_id": active_pool,
+                "deduplicated": deduplicated, "host_path": f"/opt/ppp/generator/data/platform/{rel_img_path}"}
+    except Exception as exc:
+        err_msg = exc.detail if isinstance(exc, HTTPException) else str(exc)
+        store.audit("pxe_import_image_failed", f"name={original} pool={active_pool} error={err_msg}")
+        print(f"[image-ingest-failed] name={original} pool={active_pool} error={err_msg}", flush=True)
+        raise
+    finally:
+        staged.unlink(missing_ok=True)
+        if final is not None:
+            with store.connect() as db:
+                owned = db.execute("SELECT 1 FROM pxe_images WHERE path=?", (f"{rel_prefix}images/{final.name}",)).fetchone()
+            if not owned:
+                final.unlink(missing_ok=True)
+
+
 async def _ingest_image(filename: str, chunks, pool_id: int | None = None) -> dict:
     original = Path(filename).name
     ext = Path(original).suffix.lower()
@@ -956,15 +1414,13 @@ async def _ingest_image(filename: str, chunks, pool_id: int | None = None) -> di
         store.audit("pxe_import_image_failed", f"name={original} error={msg}")
         raise HTTPException(422, msg)
     active_pool = _default_pool_id() if pool_id is None else pool_id
-    base_dir, rel_prefix = _pool_dirs(active_pool)
-    img_dir, linux_dir, winpe_dir = base_dir / "images", base_dir / "linux", base_dir / "winpe"
-    for d in (img_dir, linux_dir, winpe_dir):
-        d.mkdir(parents=True, exist_ok=True)
+    base_dir, _ = _pool_dirs(active_pool)
+    img_dir = base_dir / "images"
+    img_dir.mkdir(parents=True, exist_ok=True)
     temp = img_dir / f".{secrets.token_hex(12)}.upload{ext}"
     digest = hashlib.sha256()
     size = 0
     header = bytearray()
-    final = None
     try:
         with temp.open("xb") as output:
             pending = bytearray()
@@ -984,167 +1440,36 @@ async def _ingest_image(filename: str, chunks, pool_id: int | None = None) -> di
                 block = bytes(pending)
                 digest.update(block)
                 await asyncio.to_thread(output.write, block)
-        if size < 10 * 1024 * 1024:
-            raise HTTPException(422, "镜像文件过小")
-        if ext in (".wim", ".esd") and bytes(header) not in WIM_MAGIC:
-            raise HTTPException(422, "文件头不是有效的 WIM/ESD 镜像")
-        sha = digest.hexdigest()
-        with store.connect() as db:
-            existing = db.execute("SELECT id,kind,path,storage_pool_id FROM pxe_images WHERE sha256=?", (sha,)).fetchone()
-        if existing:
-            return {"id": existing["id"], "sha256": sha, "kind": existing["kind"], "size": size,
-                    "storage_pool_id": existing["storage_pool_id"], "deduplicated": True,
-                    "host_path": f"/opt/ppp/generator/data/platform/{existing['path']}"}
-        kernel = initrd = boot_dir = wim_path = None
-        if ext in (".wim", ".esd"):
-            final = img_dir / f"{sha}{ext}"
-            if final.exists():
-                temp.unlink()
-            else:
-                temp.replace(final)
-            rel_img_path = f"{rel_prefix}images/{sha}{ext}"
-            kind = "wim"
-            wim_path = rel_img_path
-        elif UBUNTU_ISO_RE.search(original):
-            final = img_dir / f"{sha}{ext}"
-            if final.exists():
-                temp.unlink()
-            else:
-                temp.replace(final)
-            rel_img_path = f"{rel_prefix}images/{sha}{ext}"
-            kind = "ubuntu"
-            kernel, initrd = await _extract_ubuntu(final, sha, linux_dir=linux_dir, rel_prefix=rel_prefix)
-        else:
-            # Windows ISO / WinPE ISO: extract boot files & ISO tree directly from temp,
-            # then let finally remove temp so we never store a redundant second copy of the .iso.
-            try:
-                extracted_wim = await asyncio.to_thread(_extract_winpe, temp, winpe_dir / sha, sha)
-                wim_path = f"{rel_prefix}{extracted_wim}" if extracted_wim else None
-            except Exception:
-                shutil.rmtree(winpe_dir / sha, ignore_errors=True)
-                raise
-            kind = "windows_iso" if wim_path else "winpe"
-            boot_dir = f"{rel_prefix}winpe/{sha}"
-            rel_img_path = boot_dir
-        wim_indexes = None
-        if wim_path:
-            wim_indexes = json.dumps(await asyncio.to_thread(_inspect_wim_indexes, DATA / wim_path))
-        with store.connect() as db:
-            existing = db.execute("SELECT id,kind FROM pxe_images WHERE sha256=?", (sha,)).fetchone()
-            if existing:
-                image_id = existing["id"]
-                kind = existing["kind"]
-            else:
-                cur = db.execute("""INSERT INTO pxe_images(name,kind,path,sha256,size,kernel_path,initrd_path,boot_dir,wim_path,wim_indexes,storage_pool_id,created_at)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""", (original, kind, rel_img_path, sha, size, kernel, initrd,
-                                                          boot_dir, wim_path, wim_indexes, active_pool, int(time.time())))
-                image_id = cur.lastrowid
-        final = None
-        _sync_wim_share()
-        store.audit("pxe_import_image", f"image={image_id} kind={kind} pool={active_pool} sha256={sha}")
-        return {"id": image_id, "sha256": sha, "kind": kind, "size": size, "storage_pool_id": active_pool,
-                "deduplicated": False, "host_path": f"/opt/ppp/generator/data/platform/{rel_img_path}"}
     except Exception as exc:
+        temp.unlink(missing_ok=True)
         err_msg = exc.detail if isinstance(exc, HTTPException) else str(exc)
         store.audit("pxe_import_image_failed", f"name={original} pool={active_pool} error={err_msg}")
-        print(f"[image-ingest-failed] name={original} pool={active_pool} error={err_msg}", flush=True)
         raise
-    finally:
-        temp.unlink(missing_ok=True)
-        if final is not None:
-            with store.connect() as db:
-                owned = db.execute("SELECT 1 FROM pxe_images WHERE path=?", (f"{rel_prefix}images/{final.name}",)).fetchone()
-            if not owned:
-                final.unlink(missing_ok=True)
+    return await _finalize_staged_image(original, ext, temp, active_pool, digest.hexdigest(), size, bytes(header))
 
 
 async def _ingest_staged_file(filename: str, staged: Path, active_pool: int) -> dict:
     """Finalize an already-uploaded temporary file (used by chunked resumable upload)."""
     original = Path(filename).name
     ext = Path(original).suffix.lower()
-    base_dir, rel_prefix = _pool_dirs(active_pool)
-    img_dir, linux_dir, winpe_dir = base_dir / "images", base_dir / "linux", base_dir / "winpe"
-    for d in (img_dir, linux_dir, winpe_dir):
-        d.mkdir(parents=True, exist_ok=True)
-    final = None
-    try:
-        def _hash_and_header() -> tuple[str, int, bytes]:
-            h = hashlib.sha256()
-            hdr = b""
-            total = 0
-            with staged.open("rb") as f:
-                while buf := f.read(4 * 1024 * 1024):
-                    if not hdr:
-                        hdr = buf[:8]
-                    total += len(buf)
-                    h.update(buf)
-            return h.hexdigest(), total, hdr
+    def _hash_and_header() -> tuple[str, int, bytes]:
+        h = hashlib.sha256()
+        hdr = b""
+        total = 0
+        with staged.open("rb") as f:
+            while buf := f.read(4 * 1024 * 1024):
+                if not hdr:
+                    hdr = buf[:8]
+                total += len(buf)
+                h.update(buf)
+        return h.hexdigest(), total, hdr
 
+    try:
         sha, size, header = await asyncio.to_thread(_hash_and_header)
-        if size < 10 * 1024 * 1024:
-            raise HTTPException(422, "镜像文件过小")
-        if ext in (".wim", ".esd") and header not in WIM_MAGIC:
-            raise HTTPException(422, "文件头不是有效的 WIM/ESD 镜像")
-        with store.connect() as db:
-            existing = db.execute("SELECT id,kind,path,storage_pool_id FROM pxe_images WHERE sha256=?", (sha,)).fetchone()
-        if existing:
-            return {"id": existing["id"], "sha256": sha, "kind": existing["kind"], "size": size,
-                    "storage_pool_id": existing["storage_pool_id"], "deduplicated": True,
-                    "host_path": f"/opt/ppp/generator/data/platform/{existing['path']}"}
-        kernel = initrd = boot_dir = wim_path = None
-        if ext in (".wim", ".esd"):
-            final = img_dir / f"{sha}{ext}"
-            if final.exists():
-                staged.unlink()
-            else:
-                staged.replace(final)
-            rel_img_path = f"{rel_prefix}images/{sha}{ext}"
-            kind = "wim"
-            wim_path = rel_img_path
-        elif UBUNTU_ISO_RE.search(original):
-            final = img_dir / f"{sha}{ext}"
-            if final.exists():
-                staged.unlink()
-            else:
-                staged.replace(final)
-            rel_img_path = f"{rel_prefix}images/{sha}{ext}"
-            kind = "ubuntu"
-            kernel, initrd = await _extract_ubuntu(final, sha, linux_dir=linux_dir, rel_prefix=rel_prefix)
-        else:
-            try:
-                extracted_wim = await asyncio.to_thread(_extract_winpe, staged, winpe_dir / sha, sha)
-                wim_path = f"{rel_prefix}{extracted_wim}" if extracted_wim else None
-            except Exception:
-                shutil.rmtree(winpe_dir / sha, ignore_errors=True)
-                raise
-            kind = "windows_iso" if wim_path else "winpe"
-            boot_dir = f"{rel_prefix}winpe/{sha}"
-            rel_img_path = boot_dir
-        wim_indexes = None
-        if wim_path:
-            wim_indexes = json.dumps(await asyncio.to_thread(_inspect_wim_indexes, DATA / wim_path))
-        with store.connect() as db:
-            cur = db.execute("""INSERT INTO pxe_images(name,kind,path,sha256,size,kernel_path,initrd_path,boot_dir,wim_path,wim_indexes,storage_pool_id,created_at)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""", (original, kind, rel_img_path, sha, size, kernel, initrd,
-                                                      boot_dir, wim_path, wim_indexes, active_pool, int(time.time())))
-            image_id = cur.lastrowid
-        final = None
-        _sync_wim_share()
-        store.audit("pxe_import_image", f"image={image_id} kind={kind} pool={active_pool} sha256={sha}")
-        return {"id": image_id, "sha256": sha, "kind": kind, "size": size, "storage_pool_id": active_pool,
-                "deduplicated": False, "host_path": f"/opt/ppp/generator/data/platform/{rel_img_path}"}
-    except Exception as exc:
-        err_msg = exc.detail if isinstance(exc, HTTPException) else str(exc)
-        store.audit("pxe_import_image_failed", f"name={original} pool={active_pool} error={err_msg}")
-        print(f"[image-ingest-failed] name={original} pool={active_pool} error={err_msg}", flush=True)
-        raise
-    finally:
+    except Exception:
         staged.unlink(missing_ok=True)
-        if final is not None:
-            with store.connect() as db:
-                owned = db.execute("SELECT 1 FROM pxe_images WHERE path=?", (f"{rel_prefix}images/{final.name}",)).fetchone()
-            if not owned:
-                final.unlink(missing_ok=True)
+        raise
+    return await _finalize_staged_image(original, ext, staged, active_pool, sha, size, header)
 
 
 @router.delete("/api/platform/images/{image_id}")
@@ -1428,6 +1753,9 @@ def delete_driver(request: Request, driver_id: int, x_csrf_token: str = Header(d
             raise
     if trash and trash.exists():
         shutil.rmtree(trash, ignore_errors=True)
+    if DRIVER_CACHE.is_dir():
+        shutil.rmtree(DRIVER_CACHE, ignore_errors=True)
+        DRIVER_CACHE.mkdir(parents=True, exist_ok=True)
     store.audit("pxe_delete_driver", f"driver={driver_id} sha256={row['sha256']}")
     return {"id": driver_id, "deleted": True}
 
@@ -1475,43 +1803,58 @@ def create_profile(request: Request, payload: ProfileInput, x_csrf_token: str = 
     if payload.kind == "windows":
         return _create_windows_profile(payload)
     if not payload.version_id:
-        raise HTTPException(422, "请选择 Ubuntu 自动安装方案版本")
+        raise HTTPException(422, "请选择 Linux 自动安装方案版本")
     with store.connect() as db:
-        image = db.execute("SELECT kind,name,sha256 FROM pxe_images WHERE id=?", (payload.image_id,)).fetchone()
+        image = db.execute("SELECT kind,COALESCE(boot_mode,'') AS boot_mode,name,sha256,kernel_path FROM pxe_images WHERE id=?", (payload.image_id,)).fetchone()
         version = db.execute("SELECT data,output,sha256 FROM versions WHERE id=?", (payload.version_id,)).fetchone()
-        if not image or image["kind"] != "ubuntu" or not version:
-            raise HTTPException(422, "请选择已导入的 Ubuntu Server ISO 和有效方案版本")
+        if not image or image["kind"] not in LINUX_KINDS or not version:
+            raise HTTPException(422, "请选择已导入的 Linux 镜像和有效方案版本")
         plan = store.open_plan(version["data"])
-        if plan.get("system") != "ubuntu":
-            raise HTTPException(422, "方案版本不是 Ubuntu")
+        target_sys = plan.get("system")
+        if target_sys not in AUTO_LINUX_KINDS:
+            raise HTTPException(422, "方案版本不是受支持的 Linux 自动安装系统")
+        img_mode = image["boot_mode"] or ("ubuntu" if image["kind"] == "ubuntu" else "")
+        compatible = (
+            (target_sys == "ubuntu" and image["kind"] == "ubuntu")
+            or (target_sys == "centos" and img_mode == "anaconda")
+            or (target_sys in ("debian", "kali") and image["kind"] == target_sys and img_mode == "netboot")
+            or (target_sys == "arch" and image["kind"] == "arch" and img_mode == "arch")
+        )
+        if not compatible:
+            raise HTTPException(422, f"所选方案（{target_sys}）与镜像（{image['kind']} / {img_mode or 'legacy'}）不匹配")
         errors = renderers.validate(plan)
         if errors:
             raise HTTPException(422, "该历史版本未通过当前校验：" + "；".join(errors[:3]))
         if not version["output"]:
             raise HTTPException(422, "方案版本缺少生成文件，请重新保存方案")
-        if plan.get("ubuntu_version") and plan["ubuntu_version"] not in image["name"]:
-            raise HTTPException(422, "方案所选 Ubuntu 版本与 ISO 文件名不一致")
-        if plan.get("ubuntu_source") == "minimal":
-            source_list = LINUX / image["sha256"] / "install-sources.yaml"
-            try:
-                source_data = yaml.safe_load(source_list.read_text())
-            except (OSError, yaml.YAMLError):
-                raise HTTPException(422, "无法核对该 ISO 的精简安装源")
-            def source_ids(value):
-                if isinstance(value, dict):
-                    yield value.get("id")
-                    for child in value.values():
-                        yield from source_ids(child)
-                elif isinstance(value, list):
-                    for child in value:
-                        yield from source_ids(child)
-            if "ubuntu-server-minimal" not in set(source_ids(source_data)):
-                raise HTTPException(422, "该 ISO 未声明 ubuntu-server-minimal 安装源")
+        if target_sys == "ubuntu":
+            if plan.get("ubuntu_version") and plan["ubuntu_version"] not in image["name"]:
+                raise HTTPException(422, "方案所选 Ubuntu 版本与 ISO 文件名不一致")
+            if plan.get("ubuntu_source") == "minimal":
+                source_list = (
+                    (DATA / image["kernel_path"]).parent / "install-sources.yaml"
+                    if image["kernel_path"]
+                    else LINUX / image["sha256"] / "install-sources.yaml"
+                )
+                try:
+                    source_data = yaml.safe_load(source_list.read_text())
+                except (OSError, yaml.YAMLError):
+                    raise HTTPException(422, "无法核对该 ISO 的精简安装源")
+                def source_ids(value):
+                    if isinstance(value, dict):
+                        yield value.get("id")
+                        for child in value.values():
+                            yield from source_ids(child)
+                    elif isinstance(value, list):
+                        for child in value:
+                            yield from source_ids(child)
+                if "ubuntu-server-minimal" not in set(source_ids(source_data)):
+                    raise HTTPException(422, "该 ISO 未声明 ubuntu-server-minimal 安装源")
         cur = db.execute("""INSERT INTO pxe_profiles(name,kind,image_id,version_id,created_at,output,sha256,firmware)
-            VALUES (?,?,?,?,?,?,?,?)""", (payload.name.strip(), "ubuntu", payload.image_id, payload.version_id,
+            VALUES (?,?,?,?,?,?,?,?)""", (payload.name.strip(), target_sys, payload.image_id, payload.version_id,
                 int(time.time()), store.seal_blob(bytes(version["output"])), version["sha256"], plan.get("firmware", "uefi")))
         profile_id = cur.lastrowid
-    store.audit("pxe_create_profile", f"profile={profile_id} kind=ubuntu")
+    store.audit("pxe_create_profile", f"profile={profile_id} kind={target_sys}")
     return {"id": profile_id}
 
 
@@ -1542,6 +1885,8 @@ def _create_windows_profile(payload: ProfileInput) -> dict:
             plan = store.open_plan(version["data"])
             if plan.get("system") not in ("windows10", "windows11", "windows_server"):
                 raise HTTPException(422, "所选方案版本不是 Windows 方案")
+            if plan.get("disk_mode") != "wipe":
+                raise HTTPException(422, "Windows 全自动部署仅支持指定磁盘清盘方案；人工选盘请直接使用原版交互安装")
             errors = renderers.validate(plan)
             if errors:
                 raise HTTPException(422, "该 Windows 方案版本未通过当前校验：" + "；".join(errors[:3]))
@@ -1697,27 +2042,88 @@ def _load_menu_config() -> dict:
     return {"order": [], "hidden": []}
 
 
+def _linux_iso_tag(row: dict) -> str:
+    kind = row["kind"]
+    mode = row.get("boot_mode") or ""
+    if kind == "ubuntu":
+        return "[Original ISO]"
+    if mode == "anaconda":
+        return "[UOS Server ISO]" if kind == "uos" else "[CentOS ISO]"
+    if mode == "arch":
+        return "[Arch ISO]"
+    if mode == "live_nfs":
+        return f"[{kind.upper()} NFS]" if kind == "uos" else f"[{kind.capitalize()} NFS]"
+    if mode == "netboot":
+        return f"[{kind.capitalize()} Netboot]"
+    return "[Linux ISO]"
+
+
+def _linux_nfs_export_path(rel_path: str) -> str:
+    if rel_path.startswith("pools/"):
+        return "/export/pools/" + rel_path[len("pools/"):]
+    if rel_path.startswith("linux/"):
+        return "/export/linux/" + rel_path[len("linux/"):]
+    return "/export/" + rel_path.lstrip("/")
+
+
+def _linux_original_args(row: dict, files: str, mac: str = "") -> str:
+    mode = row.get("boot_mode") or ("ubuntu" if row["kind"] == "ubuntu" else "")
+    if mode == "anaconda":
+        return f"ip=dhcp inst.repo={files}/files/{row['path']}"
+    if mode == "arch":
+        bootif = f" BOOTIF=01-{mac.lower().replace(':', '-')}" if mac else ""
+        return f"ip=dhcp net.ifnames=0{bootif} archisobasedir=arch archiso_http_srv={files}/files/{row['path']}/"
+    if mode == "live_nfs":
+        host = _smb_host()
+        nfs_dir = _linux_nfs_export_path(row["path"])
+        extra = " union=overlay locales=zh_CN.UTF-8" if row.get("kind") in ("deepin", "uos") else ""
+        return f"boot=live components quiet{extra} ip=dhcp netboot=nfs nfsroot={host}:{nfs_dir} nfsopts=nfsvers=3,soft,timeo=100,retrans=3"
+    if mode == "netboot":
+        return "interface=auto ip=dhcp ---"
+    return f"ip=dhcp url={files}/files/{row['path']} cloud-config-url=/dev/null"
+
+
+def _linux_auto_args(kind: str, row: dict, base: str, files: str, profile_id: int,
+                     mac: str, expires: int, token: str, *, for_grub: bool = False) -> str:
+    mac_l = mac.lower()
+    if kind == "centos":
+        return f"ip=dhcp inst.repo={files}/files/{row['path']} inst.ks={base}/boot/ks/{profile_id}/{mac_l}/{expires}/{token}/ks.cfg"
+    if kind in ("debian", "kali"):
+        return f"auto=true priority=critical interface=auto netcfg/dhcp_timeout=60 url={base}/boot/preseed/{profile_id}/{mac_l}/{expires}/{token}/preseed.cfg ---"
+    if kind == "arch":
+        bootif = f" BOOTIF=01-{mac_l.replace(':', '-')}" if mac_l else ""
+        return f"ip=dhcp net.ifnames=0{bootif} archisobasedir=arch archiso_http_srv={files}/files/{row['path']}/ script={base}/boot/arch/{profile_id}/{mac_l}/{expires}/{token}/install.sh"
+    seed = f"{base}/boot/seed/{profile_id}/{mac_l}/{expires}/{token}/"
+    ds_arg = f'"ds=nocloud-net;s={seed}"' if for_grub else f"ds=nocloud-net;s={seed}"
+    return f"ip=dhcp url={files}/files/{row['path']} autoinstall {ds_arg} cloud-config-url=/dev/null"
+
+
 def _collect_menu_entries(fw_filter: str = "", *, include_hidden: bool = False, include_mok: bool = True) -> list[dict]:
     """Collect all active PXE menu entries, applying saved order and visibility."""
     raw: list[dict] = []
     images = _image_rows()
     profiles = _profile_rows()
     for row in images:
-        if row["kind"] == "ubuntu":
+        if row["kind"] in LINUX_KINDS and row["kernel_path"] and row["initrd_path"]:
             raw.append({
-                "key": f"i{row['id']}", "kind": "ubuntu_iso", "ref_id": row["id"],
+                "key": f"i{row['id']}",
+                "kind": "ubuntu_iso" if row["kind"] == "ubuntu" else "linux_iso",
+                "ref_id": row["id"],
                 "label": _ipxe_label(row["name"]) or f"ISO {row['id']}",
                 "grub_label": _grub_label(row["name"]) or f"ISO {row['id']}",
-                "tag": "[Original ISO]", "firmware": "both", "row": row,
+                "tag": _linux_iso_tag(row), "firmware": "both", "row": row,
             })
     for row in profiles:
-        if row["enabled"] and row["kind"] == "ubuntu" and row["image_kind"] == "ubuntu":
+        if row["enabled"] and row["kind"] in AUTO_LINUX_KINDS and row["image_kind"] in LINUX_KINDS:
             fw = row["firmware"] or "uefi"
+            tag = "[Auto]" if row["kind"] == "ubuntu" else f"[{row['kind'].capitalize()} Auto]"
             raw.append({
-                "key": f"p{row['id']}", "kind": "ubuntu_auto", "ref_id": row["id"],
-                "label": _ipxe_label(row["image_name"]) or f"ISO {row['image_id']}",
-                "grub_label": _grub_label(row["name"] or row["image_name"]) or f"Ubuntu {row['id']}",
-                "tag": "[Auto]", "firmware": fw, "row": row,
+                "key": f"p{row['id']}",
+                "kind": "ubuntu_auto" if row["kind"] == "ubuntu" else "linux_auto",
+                "ref_id": row["id"],
+                "label": _ipxe_label(row["name"] if row["kind"] != "ubuntu" else row["image_name"]) or f"Linux {row['id']}",
+                "grub_label": _grub_label(row["name"] or row["image_name"]) or f"Linux {row['id']}",
+                "tag": tag, "firmware": fw, "row": row,
             })
     for row in images:
         if row["kind"] in ("winpe", "windows_iso") and row["boot_dir"]:
@@ -1742,8 +2148,8 @@ def _collect_menu_entries(fw_filter: str = "", *, include_hidden: bool = False, 
     if include_mok:
         raw.append({
             "key": "mok", "kind": "system_mok", "ref_id": 0,
-            "label": "Enroll PxeHub Secure Boot MOK Key (One-time for Windows)",
-            "grub_label": "Enroll PxeHub Secure Boot MOK Key (One-time for Windows)",
+            "label": "Enroll PxeHub Secure Boot MOK Key (One-time for Windows & Non-Ubuntu Linux)",
+            "grub_label": "Enroll PxeHub Secure Boot MOK Key (One-time for Windows & Non-Ubuntu Linux)",
             "tag": "[Secure Boot]", "firmware": "uefi", "row": None,
         })
     cfg = _load_menu_config()
@@ -1816,9 +2222,6 @@ def reset_pxe_menu_config(request: Request, x_csrf_token: str = Header(default="
 @router.get("/boot/menu.ipxe", response_class=PlainTextResponse)
 def menu(request: Request, mac: str = "00:00:00:00:00:00", expires: int = 0, ticket: str = "", platform: str = ""):
     base = _public(request)
-    if request is not None and store.session(request.cookies.get("session")) and not ticket:
-        expires = int(time.time()) + 600
-        ticket = _boot_ticket(mac, expires)
     _check_boot_ticket(mac, expires, ticket)
     fw_filter = "uefi" if platform == "efi" else ("bios" if platform == "pcbios" else "")
     lines = ["#!ipxe", "menu PxeHub Boot Menu"]
@@ -1842,7 +2245,7 @@ def image_script(request: Request, image_id: int, mac: str, expires: int = 0, ti
     files = _files(request)
     _check_boot_ticket(mac, expires, ticket)
     with store.connect() as db:
-        row = db.execute("""SELECT kind,path,kernel_path,initrd_path,boot_dir FROM pxe_images
+        row = db.execute("""SELECT kind,COALESCE(boot_mode,'') AS boot_mode,path,kernel_path,initrd_path,boot_dir FROM pxe_images
             WHERE id=?""", (image_id,)).fetchone()
     if row and row["kind"] in ("winpe", "windows_iso") and row["boot_dir"]:
         client_model = " ".join(part.strip() for part in (mfr, prod) if part.strip())[:160]
@@ -1869,10 +2272,11 @@ def image_script(request: Request, image_id: int, mac: str, expires: int = 0, ti
                                   f"&mfr={quote(mfr)}&prod={quote(prod)}"),
             ]
         return _winpe_script(files, row["boot_dir"], extra_initrds=extra)
-    if not row or row["kind"] != "ubuntu" or not row["kernel_path"] or not row["initrd_path"]:
+    if not row or row["kind"] not in LINUX_KINDS or not row["kernel_path"] or not row["initrd_path"]:
         raise HTTPException(404, "ISO 不存在或引导文件未提取")
+    args = _linux_original_args(dict(row), files, mac=mac)
     return ("#!ipxe\n" +
-            f"kernel {files}/files/{row['kernel_path']} initrd=initrd ip=dhcp url={files}/files/{row['path']}\n" +
+            f"kernel {files}/files/{row['kernel_path']} initrd=initrd {args}\n" +
             f"initrd --name initrd {files}/files/{row['initrd_path']}\nboot || shell\n")
 
 
@@ -1937,7 +2341,7 @@ def profile_script(request: Request, profile_id: int, mac: str, expires: int = 0
         if row["kind"] == "windows":
             if not row["wim_path"] or not row["winpe_boot_dir"]:
                 raise HTTPException(404, "Windows 启动配置缺少 WIM 或 WinPE 引导文件")
-        elif row["image_kind"] != "ubuntu":
+        elif row["kind"] not in AUTO_LINUX_KINDS or row["image_kind"] not in LINUX_KINDS:
             raise HTTPException(404, "启动配置不存在")
         now = int(time.time())
         db.execute("INSERT INTO pxe_boot_events(profile_id,client_mac,stage,created_at) VALUES (?,?,?,?)",
@@ -1967,18 +2371,95 @@ def profile_script(request: Request, profile_id: int, mac: str, expires: int = 0
         return _winpe_script(files, row["winpe_boot_dir"], extra_initrds=extra, expected_platform=expected_platform)
     expires = int(time.time()) + 3600
     token = _signature(profile_id, mac, expires)
-    seed = f"{base}/boot/seed/{profile_id}/{mac.lower()}/{expires}/{token}/"
-    # casper's url= downloads the ISO before mounting it. Keep the installer on DHCP.
-    # iPXE passes the command line verbatim, so ';' must NOT be escaped (the "\;" form is for GRUB).
-    # nocloud-net keeps 22.04-era cloud-init working; newer releases only log a deprecation notice.
-    # cloud-config-url=/dev/null stops cloud-init from treating casper's url= (the ISO) as a config URL.
+    args = _linux_auto_args(row["kind"], dict(row), base, files, profile_id, mac, expires, token, for_grub=False)
     return ("#!ipxe\n" +
             f"iseq ${{platform}} {expected_platform} || goto wrong_firmware\n" +
-            f"kernel {files}/files/{row['kernel_path']} initrd=initrd ip=dhcp url={files}/files/{row['path']} "
-            f"autoinstall ds=nocloud-net;s={seed} cloud-config-url=/dev/null\n" +
+            f"kernel {files}/files/{row['kernel_path']} initrd=initrd {args}\n" +
             f"initrd --name initrd {files}/files/{row['initrd_path']}\nboot || goto boot_failed\n" +
             ":wrong_firmware\necho Boot mode does not match this profile\nshell\n" +
             ":boot_failed\necho Boot failed\nshell\n")
+
+
+def _load_linux_config_and_mark_fetched(profile_id: int, mac: str, expires: int, token: str,
+                                        expected_kinds: tuple[str, ...]) -> tuple[bytes, int | None, str]:
+    _check_ticket(profile_id, mac, expires, token)
+    with store.connect() as db:
+        row = db.execute("SELECT output,enabled,COALESCE(kind,'ubuntu') AS kind FROM pxe_profiles WHERE id=?",
+                         (profile_id,)).fetchone()
+        if not row or not row["enabled"] or row["kind"] not in expected_kinds:
+            raise HTTPException(404)
+        now = int(time.time())
+        db.execute("INSERT INTO pxe_boot_events(profile_id,client_mac,stage,created_at) VALUES (?,?,?,?)",
+                   (profile_id, mac.lower(), "config_fetched", now))
+        task = db.execute("SELECT id,status FROM pxe_tasks WHERE profile_id=? AND client_mac=? ORDER BY id DESC LIMIT 1",
+                          (profile_id, mac.lower())).fetchone()
+        if task and task["status"] == "boot_requested":
+            db.execute("UPDATE pxe_tasks SET status='config_fetched',updated_at=? WHERE id=?", (now, task["id"]))
+    if not row["output"]:
+        raise HTTPException(409, "方案缺少已保存的输出")
+    return store.open_blob(row["output"]), (task["id"] if task else None), row["kind"]
+
+
+@router.get("/boot/ks/{profile_id}/{mac}/{expires}/{token}/ks.cfg", response_class=PlainTextResponse)
+def serve_kickstart(profile_id: int, mac: str, expires: int, token: str):
+    data, task_id, _ = _load_linux_config_and_mark_fetched(profile_id, mac, expires, token, ("centos",))
+    text = data.decode("utf-8")
+    with store.connect() as db:
+        p_row = db.execute("""SELECT i.path AS image_path, v.data AS plan_data
+            FROM pxe_profiles p
+            JOIN pxe_images i ON i.id=p.image_id
+            LEFT JOIN versions v ON v.id=p.version_id
+            WHERE p.id=?""", (profile_id,)).fetchone()
+    if p_row and p_row["image_path"]:
+        iso_dir = DATA / p_row["image_path"]
+        has_local_repo = (
+            (iso_dir / "repodata" / "repomd.xml").is_file()
+            or (iso_dir / "BaseOS" / "repodata" / "repomd.xml").is_file()
+        )
+        if not has_local_repo and p_row["plan_data"]:
+            plan = store.open_plan(p_row["plan_data"])
+            base_mirror = renderers._linux_mirror_url(plan).rstrip("/")
+            repo_lines = (
+                f"url --url={base_mirror}/BaseOS/x86_64/os/\n"
+                f"repo --name=AppStream --baseurl={base_mirror}/AppStream/x86_64/os/"
+            )
+            text = text.replace("# PXEHUB_NET_REPO", repo_lines)
+    if task_id:
+        rep_exp = int(time.time()) + REPORT_TTL
+        url = f"{_public(None)}/boot/report/{task_id}/{rep_exp}/{_report_signature(task_id, rep_exp)}"
+        text = (text
+                .replace("# PXEHUB_PRE_CALLBACK", _report_command(f"{url}/installing"))
+                .replace("# PXEHUB_ERROR_CALLBACK", _report_command(f"{url}/failed"))
+                .replace("# PXEHUB_POST_CALLBACK", _report_command(f"{url}/installed"))
+                .replace("# PXEHUB_FIRST_BOOT_CALLBACK", _report_command(f"{url}/first_boot")))
+    return PlainTextResponse(text, headers={"Cache-Control": "no-store"})
+
+
+@router.get("/boot/preseed/{profile_id}/{mac}/{expires}/{token}/preseed.cfg", response_class=PlainTextResponse)
+def serve_preseed(profile_id: int, mac: str, expires: int, token: str):
+    data, task_id, _ = _load_linux_config_and_mark_fetched(profile_id, mac, expires, token, ("debian", "kali"))
+    text = data.decode("utf-8")
+    if task_id:
+        rep_exp = int(time.time()) + REPORT_TTL
+        url = f"{_public(None)}/boot/report/{task_id}/{rep_exp}/{_report_signature(task_id, rep_exp)}"
+        early = f"d-i preseed/early_command string wget -q -T 10 -O /dev/null --post-data= '{url}/installing' || true"
+        text = (text
+                .replace("# PXEHUB_EARLY_CMD", early)
+                .replace("# PXEHUB_LATE_CMD", f"; wget -q -T 10 -O /dev/null --post-data= '{url}/installed' || true"))
+    return PlainTextResponse(text, headers={"Cache-Control": "no-store"})
+
+
+@router.get("/boot/arch/{profile_id}/{mac}/{expires}/{token}/install.sh", response_class=PlainTextResponse)
+def serve_arch_script(profile_id: int, mac: str, expires: int, token: str):
+    data, task_id, _ = _load_linux_config_and_mark_fetched(profile_id, mac, expires, token, ("arch",))
+    text = data.decode("utf-8")
+    if task_id:
+        rep_exp = int(time.time()) + REPORT_TTL
+        url = f"{_public(None)}/boot/report/{task_id}/{rep_exp}/{_report_signature(task_id, rep_exp)}"
+        text = text.replace("__PXE_REPORT_BASE__", url)
+    else:
+        text = text.replace("__PXE_REPORT_BASE__", "")
+    return PlainTextResponse(text, headers={"Cache-Control": "no-store"})
 
 
 @router.get("/boot/seed/{profile_id}/{mac}/{expires}/{token}/user-data", response_class=PlainTextResponse)
@@ -2169,8 +2650,14 @@ def winpe_manual_load_drv():
     return PlainTextResponse("\r\n".join(lines) + "\r\n", headers={"Cache-Control": "no-store"})
 
 
-def _build_merged_winpe_wim(packs: list[dict]) -> bytes:
-    with tempfile.TemporaryDirectory() as scratch:
+def _cached_merged_winpe_wim(packs: list[dict]) -> Path:
+    DRIVER_CACHE.mkdir(parents=True, exist_ok=True)
+    sig_parts = sorted(f"{p['id']}:{p['sha256']}" for p in packs)
+    cache_key = hashlib.sha256("|".join(sig_parts).encode()).hexdigest()[:24]
+    cached = DRIVER_CACHE / f"winpe-{cache_key}.wim"
+    if cached.is_file():
+        return cached
+    with tempfile.TemporaryDirectory(dir=DRIVER_CACHE) as scratch:
         stage = Path(scratch) / "stage"
         stage.mkdir()
         for pack in packs:
@@ -2179,9 +2666,13 @@ def _build_merged_winpe_wim(packs: list[dict]) -> bytes:
                 continue
             # Namespace each pack so multiple packs with identical filenames never collide.
             _extract_driver_pack_to(src, stage / f"pack-{pack['id']}")
-        out_wim = Path(scratch) / "winpe-drv.wim"
-        _capture_wim(stage, out_wim)
-        return out_wim.read_bytes()
+        tmp_wim = DRIVER_CACHE / f".winpe-{cache_key}-{secrets.token_hex(4)}.wim"
+        try:
+            _capture_wim(stage, tmp_wim)
+            tmp_wim.replace(cached)
+        finally:
+            tmp_wim.unlink(missing_ok=True)
+    return cached
 
 
 @router.get("/boot/win/drv.xml")
@@ -2288,8 +2779,8 @@ def winpe_manual_drivers(mac: str, expires: int = 0, ticket: str = "", mfr: str 
     packs = _match_drivers("all", client_model, "winpe")
     if not packs:
         raise HTTPException(404, "没有匹配的 WinPE 驱动包")
-    return Response(_build_merged_winpe_wim(packs), media_type="application/octet-stream",
-                    headers={"Cache-Control": "no-store"})
+    return FileResponse(_cached_merged_winpe_wim(packs), media_type="application/octet-stream",
+                        headers={"Cache-Control": "no-store"})
 
 
 @router.get("/boot/win/pppfetch.exe")
@@ -2341,8 +2832,8 @@ def win_deploy_winpe_drivers(task_id: int, expires: int, token: str):
         packs = [p for p in packs if p["id"] in wanted]
     if not packs:
         raise HTTPException(404, "没有匹配的 WinPE 驱动包")
-    return Response(_build_merged_winpe_wim(packs), media_type="application/octet-stream",
-                    headers={"Cache-Control": "no-store"})
+    return FileResponse(_cached_merged_winpe_wim(packs), media_type="application/octet-stream",
+                        headers={"Cache-Control": "no-store"})
 
 
 @router.get("/boot/win/{task_id}/{expires}/{token}/drv/{driver_id}.wim")
@@ -2350,22 +2841,29 @@ def win_deploy_target_driver(task_id: int, expires: int, token: str, driver_id: 
     _check_win_deploy(task_id, expires, token)
     _load_win_task(task_id)
     with store.connect() as db:
-        row = db.execute("SELECT full_path FROM pxe_drivers WHERE id=? AND enabled=1", (driver_id,)).fetchone()
+        row = db.execute("SELECT full_path,sha256 FROM pxe_drivers WHERE id=? AND enabled=1", (driver_id,)).fetchone()
     if not row:
         raise HTTPException(404, "驱动包不存在")
     src = DATA / row["full_path"]
     if not src.is_file():
         raise HTTPException(404, "驱动文件缺失")
     if src.suffix.lower() == ".wim":
-        return Response(src.read_bytes(), media_type="application/octet-stream",
-                        headers={"Cache-Control": "no-store"})
-    # Seamless fallback for legacy .zip driver packs already stored in DB.
-    with tempfile.TemporaryDirectory() as scratch:
-        stage = Path(scratch) / "stage"
-        _extract_driver_pack_to(src, stage)
-        out_wim = Path(scratch) / "driver.wim"
-        _capture_wim(stage, out_wim)
-        return Response(out_wim.read_bytes(), media_type="application/octet-stream",
+        return FileResponse(src, media_type="application/octet-stream",
+                            headers={"Cache-Control": "no-store"})
+    # Seamless fallback for legacy .zip driver packs already stored in DB (cached on disk).
+    DRIVER_CACHE.mkdir(parents=True, exist_ok=True)
+    cached = DRIVER_CACHE / f"target-{driver_id}-{row['sha256'][:16]}.wim"
+    if not cached.is_file():
+        with tempfile.TemporaryDirectory(dir=DRIVER_CACHE) as scratch:
+            stage = Path(scratch) / "stage"
+            _extract_driver_pack_to(src, stage)
+            tmp_wim = DRIVER_CACHE / f".target-{driver_id}-{secrets.token_hex(4)}.wim"
+            try:
+                _capture_wim(stage, tmp_wim)
+                tmp_wim.replace(cached)
+            finally:
+                tmp_wim.unlink(missing_ok=True)
+    return FileResponse(cached, media_type="application/octet-stream",
                         headers={"Cache-Control": "no-store"})
 
 
@@ -2382,6 +2880,8 @@ def win_deploy_script(request: Request, task_id: int, expires: int, token: str):
             db.execute("UPDATE pxe_tasks SET status='config_fetched',updated_at=? WHERE id=?", (now, task_id))
         _append_task_log(db, task_id, "info", "winpe", "WinPE 已获取部署脚本 deploy.cmd", now)
     plan = store.open_plan(info["plan_data"]) if info["plan_data"] else None
+    if plan and plan.get("disk_mode") == "interactive":
+        raise HTTPException(409, "该历史方案为人工选盘模式，已禁止自动清盘执行")
     firmware = info["firmware"] or "uefi"
     disk_num = info["disk_number"]
     win_gb = info["windows_gb"]
@@ -2630,78 +3130,30 @@ def _grub_label(value: str) -> str:
     return _ipxe_label(value).replace('"', "").replace("'", "")
 
 
-def _wim_boot_index(wim_file: Path) -> int:
-    res = subprocess.run(["wimlib-imagex", "info", str(wim_file)], capture_output=True, text=True, timeout=60)
-    for line in res.stdout.splitlines():
-        if line.startswith("Boot Index:"):
-            try:
-                idx = int(line.split(":", 1)[1].strip())
-                if idx >= 1:
-                    return idx
-            except ValueError:
-                pass
-    return 1
-
-
-def _stage_uefi_windows_tftp(boot_dir: str, injected_files: dict[str, bytes]) -> None:
-    """Stage Microsoft-signed bootmgfw.efi, BCD, boot.sdi, and an injected boot.wim into TFTP_WIN."""
-    src_dir = DATA / boot_dir
-    src_wim = src_dir / "boot.wim"
-    src_sdi = src_dir / "boot.sdi"
-    src_bcd = src_dir / "bcd-efi" if (src_dir / "bcd-efi").is_file() else src_dir / "bcd-bios"
-    if not (src_wim.is_file() and src_sdi.is_file() and src_bcd.is_file()):
-        raise HTTPException(404, "WinPE 引导文件缺失")
-    boot_dir_out = TFTP_WIN / "Boot"
-    efi_dir_out = TFTP_WIN / "EFI" / "Microsoft" / "Boot"
-    src_dir_out = TFTP_WIN / "sources"
-    for d in (boot_dir_out, efi_dir_out, src_dir_out):
-        d.mkdir(parents=True, exist_ok=True)
-    # Locate Microsoft-signed bootmgfw.efi (from ISO efi/boot/bootx64.efi or inside boot.wim).
-    bootmgfw = boot_dir_out / "bootmgfw.efi"
-    iso_efi = None
-    if (src_dir / "iso").is_dir():
-        for cand in (src_dir / "iso").rglob("*"):
-            if cand.is_file() and cand.relative_to(src_dir / "iso").as_posix().lower() == "efi/boot/bootx64.efi":
-                iso_efi = cand
-                break
-    if iso_efi:
-        shutil.copy2(iso_efi, bootmgfw)
-    else:
-        with tempfile.TemporaryDirectory() as scratch:
-            idx = _wim_boot_index(src_wim)
-            res = subprocess.run(
-                ["wimlib-imagex", "extract", str(src_wim), str(idx),
-                 "/Windows/Boot/EFI/bootmgfw.efi", f"--dest-dir={scratch}", "--no-acls", "--quiet"],
-                capture_output=True, text=True, timeout=120,
-            )
-            extracted = Path(scratch) / "bootmgfw.efi"
-            if res.returncode != 0 or not extracted.is_file():
-                raise HTTPException(500, "无法从 boot.wim 提取 bootmgfw.efi")
-            shutil.copy2(extracted, bootmgfw)
-    for dst in (boot_dir_out / "BCD", boot_dir_out / "bcd", efi_dir_out / "BCD", efi_dir_out / "bcd"):
-        shutil.copy2(src_bcd, dst)
-    shutil.copy2(src_sdi, boot_dir_out / "boot.sdi")
-    staged_wim = src_dir_out / "boot.wim"
-    tmp_wim = src_dir_out / f".boot-{secrets.token_hex(6)}.wim"
-    shutil.copy2(src_wim, tmp_wim)
-    try:
-        if injected_files:
-            with tempfile.TemporaryDirectory() as scratch:
-                cmds = []
-                for fname, content in injected_files.items():
-                    fp = Path(scratch) / fname
-                    fp.write_bytes(content)
-                    cmds.append(f"add {fp} /Windows/System32/{fname}")
-                idx = _wim_boot_index(tmp_wim)
-                res = subprocess.run(
-                    ["wimlib-imagex", "update", str(tmp_wim), str(idx)],
-                    input="\n".join(cmds) + "\n", text=True, capture_output=True, timeout=180,
-                )
-                if res.returncode != 0:
-                    raise HTTPException(500, "注入 UEFI WinPE 引导文件失败：" + (res.stderr.strip() or "unknown"))
-        tmp_wim.replace(staged_wim)
-    finally:
-        tmp_wim.unlink(missing_ok=True)
+def _grub_linux_boot_lines(files_hp: str, kernel_path: str, initrd_path: str, args: str,
+                           label: str, *, require_mok: bool) -> list[str]:
+    if not require_mok:
+        return [
+            f'echo "Loading {label}..."',
+            f"linux (http,{files_hp})/files/{kernel_path} {args}",
+            'echo "Loading initrd..."',
+            f"initrd (http,{files_hp})/files/{initrd_path}",
+            "boot",
+        ]
+    return [
+        f'echo "Loading MOK-signed {label} (UEFI Secure Boot)..."',
+        f"if linux (http,{files_hp})/files/{kernel_path} {args}; then",
+        '  echo "Loading initrd..."',
+        f"  initrd (http,{files_hp})/files/{initrd_path}",
+        "  boot",
+        "else",
+        '  echo "PxeHub Secure Boot MOK key is not enrolled on this machine yet."',
+        '  echo "Launching one-time MOK key enrollment helper (password: 12345678)..."',
+        f"  linux (http,{files_hp})/bootfiles/mok-vmlinuz console=tty0 quiet",
+        f"  initrd (http,{files_hp})/bootfiles/mok-enroll.initrd",
+        "  boot",
+        "fi",
+    ]
 
 
 @router.get("/boot/grub/{mac}/menu.cfg", response_class=PlainTextResponse)
@@ -2710,30 +3162,54 @@ def grub_menu(request: Request, mac: str):
         raise HTTPException(400, "MAC 格式无效")
     files = _files(request)
     files_hp = _grub_http_host(files)
+    pw_enabled, _ = _boot_auth_state()
+    grub_hash = _boot_grub_hash() if pw_enabled else None
     lines = [
         "set timeout=15",
         "set default=0",
-        'menuentry "Boot local hard disk" {',
-        "  exit",
-        "}",
     ]
+    if pw_enabled and grub_hash:
+        lines += [
+            'set superusers="admin"',
+            f"password_pbkdf2 admin {grub_hash}",
+            'menuentry "Boot local hard disk" --unrestricted {',
+            "  exit",
+            "}",
+        ]
+    elif pw_enabled:
+        lines += [
+            'menuentry "Boot local hard disk" {',
+            "  exit",
+            "}",
+            'menuentry "PXE Password Enabled - Please Re-save Password in Web UI" {',
+            '  echo "UEFI GRUB auth hash missing. Please re-save PXE boot password in PxeHub Web UI."',
+            "  sleep 5",
+            "}",
+        ]
+        return PlainTextResponse("\n".join(lines) + "\n", headers={"Cache-Control": "no-store", "Connection": "close"})
+    else:
+        lines += [
+            'menuentry "Boot local hard disk" {',
+            "  exit",
+            "}",
+        ]
     for item in _collect_menu_entries(fw_filter="uefi", include_hidden=False, include_mok=True):
         kind = item["kind"]
         row = item["row"]
         label = item["grub_label"]
-        if kind == "ubuntu_iso":
+        if kind in ("ubuntu_iso", "linux_iso"):
+            args = _linux_original_args(row, files, mac=mac)
+            boot_lines = _grub_linux_boot_lines(
+                files_hp, row["kernel_path"], row["initrd_path"], args, label,
+                require_mok=(row["kind"] != "ubuntu"),
+            )
+            lines.append(f'menuentry "{label} {item["tag"]}" {{')
+            lines.extend("  " + ln for ln in boot_lines)
+            lines.append("}")
+        elif kind in ("ubuntu_auto", "linux_auto"):
             lines += [
-                f'menuentry "{label} [Original ISO]" {{',
-                '  echo "Loading Ubuntu kernel..."',
-                f'  linux (http,{files_hp})/files/{row["kernel_path"]} ip=dhcp url={files}/files/{row["path"]} cloud-config-url=/dev/null',
-                '  echo "Loading Ubuntu initrd..."',
-                f'  initrd (http,{files_hp})/files/{row["initrd_path"]}',
-                "}",
-            ]
-        elif kind == "ubuntu_auto":
-            lines += [
-                f'menuentry "{label} [Auto]" {{',
-                f'  configfile (http,{files_hp})/boot/grub/{mac.lower()}/ubuntu/{row["id"]}.cfg',
+                f'menuentry "{label} {item["tag"]}" {{',
+                f'  configfile (http,{files_hp})/boot/grub/{mac.lower()}/linux/{row["id"]}.cfg',
                 "}",
             ]
         elif kind in ("winpe", "windows_iso"):
@@ -2759,16 +3235,17 @@ def grub_menu(request: Request, mac: str):
     return PlainTextResponse("\n".join(lines) + "\n", headers={"Cache-Control": "no-store", "Connection": "close"})
 
 
-@router.get("/boot/grub/{mac}/ubuntu/{profile_id}.cfg", response_class=PlainTextResponse)
-def grub_ubuntu_profile(request: Request, mac: str, profile_id: int):
+@router.get("/boot/grub/{mac}/linux/{profile_id}.cfg", response_class=PlainTextResponse)
+def grub_linux_profile(request: Request, mac: str, profile_id: int):
     if not MAC_RE.fullmatch(mac):
         raise HTTPException(400, "MAC 格式无效")
     base, files = _public(request), _files(request)
     files_hp = _grub_http_host(files)
     with store.connect() as db:
-        row = db.execute("""SELECT p.enabled,p.firmware,i.kind,i.path,i.kernel_path,i.initrd_path
+        row = db.execute("""SELECT p.enabled,COALESCE(p.kind,'ubuntu') AS kind,p.firmware,
+            i.kind AS image_kind,i.path,i.kernel_path,i.initrd_path
             FROM pxe_profiles p JOIN pxe_images i ON i.id=p.image_id WHERE p.id=?""", (profile_id,)).fetchone()
-        if not row or not row["enabled"] or row["kind"] != "ubuntu":
+        if not row or not row["enabled"] or row["kind"] not in AUTO_LINUX_KINDS:
             raise HTTPException(404, "启动配置不存在")
         now = int(time.time())
         db.execute("INSERT INTO pxe_boot_events(profile_id,client_mac,stage,created_at) VALUES (?,?,?,?)",
@@ -2778,16 +3255,17 @@ def grub_ubuntu_profile(request: Request, mac: str, profile_id: int):
                                    "boot_requested", now, now))
     expires = int(time.time()) + 3600
     token = _signature(profile_id, mac, expires)
-    seed = f"{base}/boot/seed/{profile_id}/{mac.lower()}/{expires}/{token}/"
-    # In GRUB, ';' is a command separator so ds="nocloud-net;s=..." MUST be double-quoted.
-    return PlainTextResponse("\n".join([
-        'echo "Loading Ubuntu Autoinstall (UEFI Secure Boot)..."',
-        f'linux (http,{files_hp})/files/{row["kernel_path"]} ip=dhcp url={files}/files/{row["path"]} '
-        f'autoinstall "ds=nocloud-net;s={seed}" cloud-config-url=/dev/null',
-        'echo "Loading Ubuntu initrd..."',
-        f'initrd (http,{files_hp})/files/{row["initrd_path"]}',
-        "boot",
-    ]) + "\n", headers={"Cache-Control": "no-store", "Connection": "close"})
+    args = _linux_auto_args(row["kind"], dict(row), base, files, profile_id, mac, expires, token, for_grub=True)
+    lines = _grub_linux_boot_lines(
+        files_hp, row["kernel_path"], row["initrd_path"], args,
+        f"{row['kind']} Autoinstall", require_mok=(row["kind"] != "ubuntu"),
+    )
+    return PlainTextResponse("\n".join(lines) + "\n", headers={"Cache-Control": "no-store", "Connection": "close"})
+
+
+@router.get("/boot/grub/{mac}/ubuntu/{profile_id}.cfg", response_class=PlainTextResponse)
+def grub_ubuntu_profile(request: Request, mac: str, profile_id: int):
+    return grub_linux_profile(request, mac, profile_id)
 
 
 def _grub_ipxe_or_enroll_script(files_hp: str) -> PlainTextResponse:
@@ -2848,7 +3326,6 @@ from .platform_storage import (
 from .platform_tasks import (
     audit_logs,
     purge_logs_now,
-    retry_task,
     set_log_retention,
     task_logs,
     tasks,

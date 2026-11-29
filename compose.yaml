@@ -23,6 +23,8 @@ services:
       - ./storage:/data/platform/pools:rshared
       - /:/host-root:rslave
       - /sys/class/net/${PXE_INTERFACE:-lo}:/host-net:ro
+      - ./pxe/mok/ppp-mok.key:/mok/ppp-mok.key:ro
+      - ./pxe/boot/ppp-mok.crt:/mok/ppp-mok.crt:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/healthz', timeout=3).read()"]
       interval: 30s
@@ -31,6 +33,7 @@ services:
   files:
     image: nginx:1.27.5-alpine
     restart: unless-stopped
+    entrypoint: ["/bin/sh", "/files-entrypoint.sh"]
     ports:
       - "${PXE_FILES_PORT:-8000}:80"
     volumes:
@@ -38,6 +41,7 @@ services:
       - ./storage:/srv/data/platform/pools:ro,rslave
       - ./pxe/boot:/srv/boot:ro
       - ./pxe/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./pxe/files-entrypoint.sh:/files-entrypoint.sh:ro
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/healthz"]
       interval: 30s
@@ -69,3 +73,13 @@ services:
     volumes:
       - ./generator/data/platform:/srv/platform:ro
       - ./storage:/srv/platform/pools:ro,rslave
+  nfs:
+    build: ./nfs
+    restart: unless-stopped
+    network_mode: host
+    cap_add:
+      - DAC_READ_SEARCH
+    volumes:
+      - ./generator/data/platform:/srv/platform:ro
+      - ./generator/data/platform/linux:/export/linux:ro
+      - ./storage:/export/pools:ro,rslave

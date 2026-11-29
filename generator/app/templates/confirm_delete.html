@@ -1,4 +1,0 @@
-{% extends "base.html" %}{% block crumb %}确认删除{% endblock %}{% block nav %}<a href="{{back}}" class="btn ghost">返回</a>{% endblock %}
-{% block body %}<div class="page-head"><div><div class="eyebrow">DELETE CONFIRMATION</div><h1>{{title}}</h1><p>{{detail}}</p></div></div>
-<section class="card" style="max-width:680px"><div class="warning">此操作会删除生成器中的记录和历史输出，无法撤销。请核对后再提交。</div>{% if error %}<div class="error" style="margin-top:16px">{{error}}</div>{% endif %}
-<form method="post" action="{{action}}" style="margin-top:20px"><input type="hidden" name="csrf" value="{{csrf}}"><label class="field">请输入 <strong>{{expected}}</strong> 确认删除<input name="confirmation" autocomplete="off" required></label><div class="actions" style="padding-top:20px"><a href="{{back}}" class="btn">取消</a><button class="primary" type="submit">确认删除</button></div></form></section>{% endblock %}

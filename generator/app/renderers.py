@@ -15,11 +15,41 @@ from jsonschema import Draft7Validator
 from . import windows_catalog
 
 
+LINUX_SYSTEMS = ("ubuntu", "centos", "debian", "kali", "arch")
+WINDOWS_SYSTEMS = ("windows10", "windows11", "windows_server")
+
 MIRRORS = {
     "official": "http://archive.ubuntu.com/ubuntu/",
     "tsinghua": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/",
     "aliyun": "https://mirrors.aliyun.com/ubuntu/",
     "tencent": "https://mirrors.cloud.tencent.com/ubuntu/",
+}
+LINUX_MIRRORS = {
+    "ubuntu": MIRRORS,
+    "centos": {
+        "official": "https://mirror.stream.centos.org/9-stream/",
+        "tsinghua": "https://mirrors.tuna.tsinghua.edu.cn/centos-stream/9-stream/",
+        "aliyun": "https://mirrors.aliyun.com/centos-stream/9-stream/",
+        "tencent": "https://mirrors.cloud.tencent.com/centos-stream/9-stream/",
+    },
+    "debian": {
+        "official": "https://deb.debian.org/debian/",
+        "tsinghua": "https://mirrors.tuna.tsinghua.edu.cn/debian/",
+        "aliyun": "https://mirrors.aliyun.com/debian/",
+        "tencent": "https://mirrors.cloud.tencent.com/debian/",
+    },
+    "kali": {
+        "official": "https://http.kali.org/kali/",
+        "tsinghua": "https://mirrors.tuna.tsinghua.edu.cn/kali/",
+        "aliyun": "https://mirrors.aliyun.com/kali/",
+        "tencent": "https://mirrors.cloud.tencent.com/kali/",
+    },
+    "arch": {
+        "official": "https://geo.mirror.pkgbuild.com/",
+        "tsinghua": "https://mirrors.tuna.tsinghua.edu.cn/archlinux/",
+        "aliyun": "https://mirrors.aliyun.com/archlinux/",
+        "tencent": "https://mirrors.cloud.tencent.com/archlinux/",
+    },
 }
 UBUNTU_RELEASES = {"22.04": "jammy", "24.04": "noble", "26.04": "resolute"}
 COMMON_PACKAGES = ("docker.io", "net-tools", "curl", "vim", "git", "openssh-server", "qemu-guest-agent", "htop")
@@ -92,25 +122,27 @@ def time_computer_name(prefix: str = "") -> str:
 def validate(plan: dict) -> list[str]:
     errors = []
     system = plan.get("system")
-    if system not in ("windows10", "windows11", "windows_server", "ubuntu"):
-        errors.append("仅支持 Windows 10、11、Server 和 Ubuntu Server。")
+    if system not in (*LINUX_SYSTEMS, *WINDOWS_SYSTEMS):
+        errors.append("仅支持 Windows 10/11/Server 与 Ubuntu/CentOS 9/Debian/Kali/Arch。")
     if not HOST_RE.fullmatch(plan.get("hostname", "")):
         errors.append("主机名须为 1–63 位英文字母、数字或连字符。")
     if plan.get("firmware") not in ("uefi", "bios"):
         errors.append("请选择 UEFI 或 BIOS。")
-    if plan.get("disk_mode") not in ("interactive", "wipe"):
-        errors.append("请选择磁盘操作方式。")
+    if plan.get("disk_mode") != "wipe":
+        errors.append("仅支持自动清空指定磁盘模式。")
     if plan.get("disk_mode") == "wipe":
         disk = str(plan.get("disk", ""))
-        if system == "ubuntu":
+        if system in LINUX_SYSTEMS:
             match_type = plan.get("disk_match", "path")
-            if match_type == "path" and not DISK_RE.fullmatch(disk):
-                errors.append("Ubuntu 清盘须指定经过核对的 /dev/sdX、/dev/vdX 或 /dev/nvmeXnY。")
+            if system != "ubuntu" and match_type != "path":
+                errors.append("非 Ubuntu Linux 清盘仅支持按设备路径（/dev/sdX、/dev/vdX 或 /dev/nvmeXnY）。")
+            elif match_type == "path" and not DISK_RE.fullmatch(disk):
+                errors.append("Linux 清盘须指定经过核对的 /dev/sdX、/dev/vdX 或 /dev/nvmeXnY。")
             elif match_type == "serial" and not SERIAL_RE.fullmatch(disk):
                 errors.append("Ubuntu 按序列号选盘时，请填写目标磁盘的完整序列号。")
             elif match_type not in ("path", "serial"):
-                errors.append("Ubuntu 目标盘匹配方式无效。")
-        if system != "ubuntu" and (not disk.isdigit() or int(disk) > 99):
+                errors.append("Linux 目标盘匹配方式无效。")
+        if system in WINDOWS_SYSTEMS and (not disk.isdigit() or int(disk) > 99):
             errors.append("Windows 清盘须明确填写经核对的磁盘编号。")
         for field, (minimum, maximum) in SIZE_FIELDS.items():
             try:
@@ -123,34 +155,35 @@ def validate(plan: dict) -> list[str]:
                 errors.append(f"{field} 容量超出允许范围。")
         if plan.get("storage_layout", "direct") not in ("direct", "lvm", "custom"):
             errors.append("磁盘布局无效。")
-    if system == "ubuntu":
+    if system in LINUX_SYSTEMS:
         mirror = plan.get("mirror", "tsinghua")
         if mirror == "custom":
             url = plan.get("mirror_custom", "")
             if not url.startswith(("https://", "http://")) or any(char.isspace() for char in url) or "#" in url:
                 errors.append("自定义镜像源须为有效的 HTTP(S) 地址。")
-        elif mirror not in MIRRORS:
+        elif mirror not in LINUX_MIRRORS.get(system, MIRRORS):
             errors.append("镜像源无效。")
-        version = plan.get("ubuntu_version", "26.04")
-        if version not in UBUNTU_RELEASES:
-            errors.append("请选择受支持的 Ubuntu Server 版本。")
-        iso_name = plan.get("iso_name", "")
-        found_version = re.search(r"ubuntu[-_](\d{2}\.\d{2})(?:\.\d+)?[-_]", iso_name, re.IGNORECASE)
-        if found_version and found_version.group(1) != version:
-            errors.append("Ubuntu 版本与填写的 ISO 文件名不一致。")
+        if system == "ubuntu":
+            version = plan.get("ubuntu_version", "26.04")
+            if version not in UBUNTU_RELEASES:
+                errors.append("请选择受支持的 Ubuntu Server 版本。")
+            iso_name = plan.get("iso_name", "")
+            found_version = re.search(r"ubuntu[-_](\d{2}\.\d{2})(?:\.\d+)?[-_]", iso_name, re.IGNORECASE)
+            if found_version and found_version.group(1) != version:
+                errors.append("Ubuntu 版本与填写的 ISO 文件名不一致。")
+            if plan.get("ubuntu_source", "default") not in ("default", "minimal"):
+                errors.append("Ubuntu 安装源无效。")
         packages = plan.get("packages", [])
         if len(packages) > 100 or any(not PACKAGE_RE.fullmatch(p) for p in packages):
             errors.append("软件包名称不合法，或超过 100 个。")
         if not USER_RE.fullmatch(plan.get("username", "")):
-            errors.append("Ubuntu 用户名须符合 Linux 账户命名规则。")
+            errors.append("Linux 用户名须符合账户命名规则。")
         if not plan.get("password_hash"):
-            errors.append("Ubuntu 需要账户密码哈希。")
-        if plan.get("ubuntu_source", "default") not in ("default", "minimal"):
-            errors.append("Ubuntu 安装源无效。")
+            errors.append("Linux 方案需要账户密码哈希。")
         if plan.get("ubuntu_shutdown", "reboot") not in ("reboot", "poweroff"):
-            errors.append("Ubuntu 结束动作无效。")
+            errors.append("安装结束动作无效。")
         if plan.get("ubuntu_network_mode", "dhcp") not in ("dhcp", "static"):
-            errors.append("Ubuntu 网络模式无效。")
+            errors.append("Linux 网络模式无效。")
         if plan.get("ubuntu_network_mode") == "static":
             if not IFACE_RE.fullmatch(plan.get("ubuntu_network_interface", "")):
                 errors.append("静态网络需要有效的网卡名，例如 ens18。")
@@ -163,9 +196,8 @@ def validate(plan: dict) -> list[str]:
                 dns = [ipaddress.ip_address(x.strip()) for x in plan.get("ubuntu_dns", "").split(",") if x.strip()]
                 if address.version != gateway.version or not dns:
                     raise ValueError()
-                if p_disable_ipv6 := plan.get("ubuntu_disable_ipv6", False):
-                    if address.version == 6:
-                        errors.append("已开启关闭 IPv6 时不能配置 IPv6 静态地址。")
+                if plan.get("ubuntu_disable_ipv6", False) and address.version == 6:
+                    errors.append("已开启关闭 IPv6 时不能配置 IPv6 静态地址。")
             except ValueError:
                 errors.append("静态网络需要同版本的 CIDR 地址和网关，以及至少一个有效 DNS。")
         keys = [line.strip() for line in plan.get("ubuntu_ssh_keys", "").splitlines() if line.strip()]
@@ -173,7 +205,7 @@ def validate(plan: dict) -> list[str]:
             errors.append("SSH 公钥格式无效，或超过 20 条。")
         if len(plan.get("ubuntu_first_boot", "")) > 4000:
             errors.append("首次启动命令不能超过 4000 字符。")
-    elif system in ("windows10", "windows11", "windows_server"):
+    elif system in WINDOWS_SYSTEMS:
         driver_path = plan.get("windows_driver_path", "")
         if driver_path and not WINDOWS_DRIVER_RE.fullmatch(driver_path):
             errors.append("驱动路径须为 WinPE 中的 X: 盘目录，例如 X:\\drivers。")
@@ -240,10 +272,13 @@ def validate(plan: dict) -> list[str]:
             errors.append(f"首次登录命令超过 {PLAN_RULES['first_logon_max']} 字符限制，请改用「安装后 PowerShell 脚本」。")
         if not errors:
             try:
-                sample_root = ET.fromstring(render_windows(plan, for_wim=True))
-                for cmd_el in sample_root.findall(".//{*}FirstLogonCommands//{*}CommandLine"):
-                    if cmd_el.text and len(cmd_el.text) > PLAN_RULES["first_logon_max"]:
-                        errors.append(f"生成的 FirstLogonCommands 命令超过 {PLAN_RULES['first_logon_max']} 字符限制（当前 {len(cmd_el.text)} 字符）。")
+                for is_wim in (True, False):
+                    sample_root = ET.fromstring(render_windows(plan, for_wim=is_wim))
+                    for cmd_el in sample_root.findall(".//{*}FirstLogonCommands//{*}CommandLine"):
+                        if cmd_el.text and len(cmd_el.text) > PLAN_RULES["first_logon_max"]:
+                            errors.append(f"生成的 FirstLogonCommands 命令超过 {PLAN_RULES['first_logon_max']} 字符限制（当前 {len(cmd_el.text)} 字符）。")
+                            break
+                    if errors:
                         break
             except Exception:
                 pass
@@ -263,8 +298,6 @@ def validate(plan: dict) -> list[str]:
             errors.append("Windows 账户类型无效。")
         if plan.get("windows_product_key") and not KEY_RE.fullmatch(plan["windows_product_key"].upper()):
             errors.append("Windows 产品密钥格式应为 XXXXX-XXXXX-XXXXX-XXXXX-XXXXX。")
-        if len(plan.get("windows_first_logon", "")) > 500:
-            errors.append("首次登录命令不能超过 500 字符。")
         if len(plan.get("windows_post_ps", "")) > 8000:
             errors.append("安装后 PowerShell 脚本不能超过 8000 字符。")
         if (plan.get("windows_first_logon") or plan.get("windows_post_ps")) and not plan.get("windows_auto_logon"):
@@ -592,8 +625,23 @@ def render_windows(p: dict, *, for_wim: bool = False, first_boot_callback: str =
             )
     elif p.get("windows_post_ps", "").strip():
         import base64
-        encoded = base64.b64encode(p["windows_post_ps"].strip().encode("utf-16le")).decode("ascii")
-        taskbar_commands.append(f"powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand {encoded}")
+        script_text = p["windows_post_ps"].strip()
+        encoded = base64.b64encode(script_text.encode("utf-16le")).decode("ascii")
+        inline_cmd = f"powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand {encoded}"
+        if len(inline_cmd) <= PLAN_RULES["first_logon_max"]:
+            taskbar_commands.append(inline_cmd)
+        else:
+            b64_utf8 = base64.b64encode(script_text.encode("utf-8-sig")).decode("ascii")
+            chunk_len = 160
+            for idx in range(0, len(b64_utf8), chunk_len):
+                op = ">" if idx == 0 else ">>"
+                taskbar_commands.append(f"cmd /c echo {b64_utf8[idx:idx + chunk_len]}{op}C:\\Windows\\Temp\\ppp-post.b64")
+            taskbar_commands.append(
+                "powershell -NoP -EP Bypass -C \""
+                "[IO.File]::WriteAllBytes('C:\\Windows\\Temp\\ppp-post.ps1',"
+                "[Convert]::FromBase64String((gc C:\\Windows\\Temp\\ppp-post.b64 -Raw)));"
+                "& C:\\Windows\\Temp\\ppp-post.ps1;rm C:\\Windows\\Temp\\ppp-post.*\""
+            )
     if first_boot_callback:
         taskbar_commands.append(first_boot_callback)
     if taskbar_commands:
@@ -723,17 +771,363 @@ def render_ubuntu(p: dict) -> bytes:
     return user_data.encode("utf-8")
 
 
+def _linux_mirror_url(p: dict) -> str:
+    system = p.get("system", "ubuntu")
+    mirror = p.get("mirror", "tsinghua")
+    if mirror == "custom":
+        return p.get("mirror_custom", "").strip()
+    table = LINUX_MIRRORS.get(system, MIRRORS)
+    return table.get(mirror, next(iter(table.values())))
+
+
+def _sh_single_quote(value: str) -> str:
+    return "'" + value.replace("'", "'\"'\"'") + "'"
+
+
+def render_kickstart(p: dict) -> bytes:
+    """Render RHEL 9 / CentOS Stream 9 / Rocky / Alma / UOS-Server Kickstart."""
+    disk_name = Path(p["disk"]).name
+    lang = p.get("locale") or "zh_CN.UTF-8"
+    keyboard = p.get("keyboard") or "us"
+    tz = p.get("timezone") or "Asia/Shanghai"
+    noipv6 = " --noipv6" if p.get("ubuntu_disable_ipv6") else ""
+    if p.get("ubuntu_network_mode") == "static":
+        iface = ipaddress.ip_interface(p["ubuntu_static_address"])
+        dns = ",".join(x.strip() for x in p["ubuntu_dns"].split(",") if x.strip())
+        net_line = (
+            f"network --bootproto=static --device={p['ubuntu_network_interface']} "
+            f"--ip={iface.ip} --netmask={iface.netmask} --gateway={p['ubuntu_gateway']} "
+            f"--nameserver={dns} --activate --onboot=yes{noipv6} --hostname={p['hostname']}"
+        )
+    else:
+        net_line = f"network --bootproto=dhcp --activate --onboot=yes{noipv6} --hostname={p['hostname']}"
+    lines = [
+        "# PxeHub RHEL 9+ / CentOS Stream 9 Kickstart",
+        "text",
+        "eula --agreed",
+        "# PXEHUB_NET_REPO",
+        "poweroff" if p.get("ubuntu_shutdown") == "poweroff" else "reboot",
+        f"lang {lang}",
+        f"keyboard --vckeymap={keyboard}",
+        f"timezone {tz} --utc",
+        net_line,
+        "rootpw --lock",
+        f"user --name={p['username']} --groups=wheel --iscrypted --password={p['password_hash']}",
+    ]
+    for key in [ln.strip() for ln in p.get("ubuntu_ssh_keys", "").splitlines() if ln.strip()]:
+        lines.append(f'sshkey --username={p["username"]} "{key}"')
+    lines += [
+        "firewall --enabled --service=ssh",
+        "zerombr",
+        f"clearpart --all --initlabel --drives={disk_name}",
+        f"ignoredisk --only-use={disk_name}",
+    ]
+    layout = p.get("storage_layout", "direct")
+    if layout == "custom":
+        if p["firmware"] == "uefi":
+            lines.append(f'part /boot/efi --fstype="efi" --ondisk={disk_name} --size={size(p, "efi_mb", 512)}')
+        lines.append(f'part /boot --fstype="xfs" --ondisk={disk_name} --size=1024')
+        root_gb = size(p, "root_gb", 0)
+        home_gb = size(p, "home_gb", 0)
+        swap_gb = size(p, "swap_gb", 0)
+        if root_gb > 0:
+            lines.append(f'part / --fstype="xfs" --ondisk={disk_name} --size={root_gb * 1024}')
+        else:
+            lines.append(f'part / --fstype="xfs" --ondisk={disk_name} --size=8192 --grow')
+        if home_gb > 0:
+            lines.append(f'part /home --fstype="xfs" --ondisk={disk_name} --size={home_gb * 1024}')
+        if swap_gb > 0:
+            lines.append(f'part swap --fstype="swap" --ondisk={disk_name} --size={swap_gb * 1024}')
+    else:
+        part_type = "lvm" if layout == "lvm" else "plain"
+        lines.append(f"autopart --type={part_type}")
+    pkgs = ["@^minimal-environment"]
+    if p.get("ubuntu_ssh_install", True):
+        pkgs.append("openssh-server")
+    for pkg in p.get("packages", []):
+        if pkg not in ("openssh-server", "docker.io"):
+            pkgs.append(pkg)
+    lines += ["", "%packages", *pkgs, "%end", "", "%pre --erroronfail", "# PXEHUB_PRE_CALLBACK", "%end", "", "%onerror", "# PXEHUB_ERROR_CALLBACK", "%end"]
+    first_boot = (p.get("ubuntu_first_boot") or "").strip()
+    lines += [
+        "",
+        "%post --log=/root/pxehub-post.log",
+        f'echo "{p["username"]} ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/90-pxehub && chmod 440 /etc/sudoers.d/90-pxehub',
+        "# PXEHUB_POST_CALLBACK",
+    ]
+    if first_boot:
+        lines += [
+            "cat > /usr/local/sbin/pxehub-firstboot.sh <<'PXEEOF'",
+            "#!/bin/bash",
+            first_boot,
+            "# PXEHUB_FIRST_BOOT_CALLBACK",
+            "systemctl disable pxehub-firstboot.service >/dev/null 2>&1 || true",
+            "PXEEOF",
+            "chmod +x /usr/local/sbin/pxehub-firstboot.sh",
+            "cat > /etc/systemd/system/pxehub-firstboot.service <<'UNITEOF'",
+            "[Unit]",
+            "Description=PxeHub First Boot Script",
+            "After=network-online.target",
+            "Wants=network-online.target",
+            "[Service]",
+            "Type=oneshot",
+            "ExecStart=/usr/local/sbin/pxehub-firstboot.sh",
+            "[Install]",
+            "WantedBy=multi-user.target",
+            "UNITEOF",
+            "systemctl enable pxehub-firstboot.service",
+        ]
+    else:
+        lines.append("# PXEHUB_FIRST_BOOT_SERVICE")
+    lines.append("%end")
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def render_preseed(p: dict) -> bytes:
+    """Render Debian / Kali Linux d-i Preseed configuration."""
+    from urllib.parse import urlparse
+    parsed = urlparse(_linux_mirror_url(p))
+    mirror_host = parsed.netloc or "mirrors.tuna.tsinghua.edu.cn"
+    mirror_dir = "/" + (parsed.path.strip("/") or p.get("system", "debian"))
+    mirror_proto = parsed.scheme if parsed.scheme in ("http", "https") else "http"
+    locale = p.get("locale") or "zh_CN.UTF-8"
+    lang = locale.split(".")[0]
+    keyboard = p.get("keyboard") or "us"
+    tz = p.get("timezone") or "Asia/Shanghai"
+    lines = [
+        f"# PxeHub {p.get('system', 'debian')} Preseed",
+        f"d-i debian-installer/locale string {locale}",
+        f"d-i debian-installer/language string {lang}",
+        f"d-i keyboard-configuration/xkb-keymap select {keyboard}",
+        f"d-i netcfg/get_hostname string {p['hostname']}",
+        "d-i netcfg/get_domain string localdomain",
+        "d-i netcfg/choose_interface select auto",
+    ]
+    if p.get("ubuntu_network_mode") == "static":
+        iface = ipaddress.ip_interface(p["ubuntu_static_address"])
+        dns_list = " ".join(x.strip() for x in p["ubuntu_dns"].split(",") if x.strip())
+        lines += [
+            "d-i netcfg/disable_autoconfig boolean true",
+            f"d-i netcfg/get_ipaddress string {iface.ip}",
+            f"d-i netcfg/get_netmask string {iface.netmask}",
+            f"d-i netcfg/get_gateway string {p['ubuntu_gateway']}",
+            f"d-i netcfg/get_nameservers string {dns_list}",
+            "d-i netcfg/confirm_static boolean true",
+        ]
+    lines += [
+        f"d-i mirror/protocol string {mirror_proto}",
+        "d-i mirror/country string manual",
+        f"d-i mirror/{mirror_proto}/hostname string {mirror_host}",
+        f"d-i mirror/{mirror_proto}/directory string {mirror_dir}",
+        f'd-i mirror/{mirror_proto}/proxy string ""',
+        *(["d-i mirror/suite string kali-rolling"] if p.get("system") == "kali" else []),
+        "d-i clock-setup/utc boolean true",
+        f"d-i time/zone string {tz}",
+        "d-i passwd/root-login boolean false",
+        f"d-i passwd/user-fullname string {p['username']}",
+        f"d-i passwd/username string {p['username']}",
+        f"d-i passwd/user-password-crypted password {p['password_hash']}",
+        "d-i user-setup/allow-password-weak boolean true",
+        f"d-i partman-auto/disk string {p['disk']}",
+        "d-i partman-auto/method string " + ("lvm" if p.get("storage_layout") == "lvm" else "regular"),
+        "d-i partman-auto/choose_recipe select atomic",
+        "d-i partman-lvm/device_remove_lvm boolean true",
+        "d-i partman-lvm/confirm boolean true",
+        "d-i partman-lvm/confirm_nooverwrite boolean true",
+        "d-i partman-partitioning/confirm_write_new_label boolean true",
+        "d-i partman/choose_partition select finish",
+        "d-i partman/confirm boolean true",
+        "d-i partman/confirm_nooverwrite boolean true",
+        "d-i partman-efi/non_efi_system boolean true" if p["firmware"] == "uefi" else "d-i partman-efi/non_efi_system boolean false",
+        "d-i grub-installer/only_debian boolean true",
+        f"d-i grub-installer/bootdev string {p['disk']}",
+        "tasksel tasksel/first multiselect standard",
+    ]
+    pkgs = list(dict.fromkeys((["openssh-server"] if p.get("ubuntu_ssh_install", True) else []) + list(p.get("packages", []))))
+    if pkgs:
+        lines.append(f"d-i pkgsel/include string {' '.join(pkgs)}")
+    lines.append("d-i pkgsel/upgrade select none")
+    lines.append("popularity-contest popularity-contest/participate boolean false")
+    late_cmds = [f"echo '{p['username']} ALL=(ALL) NOPASSWD:ALL' > /target/etc/sudoers.d/90-pxehub && chmod 440 /target/etc/sudoers.d/90-pxehub"]
+    keys = [ln.strip() for ln in p.get("ubuntu_ssh_keys", "").splitlines() if ln.strip()]
+    if keys:
+        joined = "\\n".join(keys).replace("'", "'\"'\"'")
+        late_cmds.append(f"in-target mkdir -p /home/{p['username']}/.ssh && printf '{joined}\\n' > /target/home/{p['username']}/.ssh/authorized_keys && in-target chown -R {p['username']}:{p['username']} /home/{p['username']}/.ssh && chmod 700 /target/home/{p['username']}/.ssh && chmod 600 /target/home/{p['username']}/.ssh/authorized_keys")
+    if p.get("ubuntu_disable_ipv6"):
+        late_cmds.append("printf 'net.ipv6.conf.all.disable_ipv6=1\\nnet.ipv6.conf.default.disable_ipv6=1\\n' > /target/etc/sysctl.d/99-pxehub-noipv6.conf")
+    first_boot = (p.get("ubuntu_first_boot") or "").strip()
+    if first_boot:
+        script_b64 = __import__("base64").b64encode((first_boot + "\n").encode("utf-8")).decode("ascii")
+        late_cmds.append(f"echo '{script_b64}' | base64 -d > /target/usr/local/sbin/pxehub-firstboot.sh && chmod +x /target/usr/local/sbin/pxehub-firstboot.sh")
+    lines += [
+        "# PXEHUB_EARLY_CMD",
+        f"d-i preseed/late_command string {'; '.join(late_cmds)} # PXEHUB_LATE_CMD",
+        "d-i debian-installer/exit/poweroff boolean true" if p.get("ubuntu_shutdown") == "poweroff" else "d-i finish-install/reboot_in_progress note",
+    ]
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def render_arch_script(p: dict) -> bytes:
+    """Render self-contained Arch Linux automated install script executed via archiso script=."""
+    mirror_url = _linux_mirror_url(p).rstrip("/")
+    disk = p["disk"]
+    uefi = p["firmware"] == "uefi"
+    locale = p.get("locale") or "en_US.UTF-8"
+    tz = p.get("timezone") or "Asia/Shanghai"
+    pkgs = ["base", "linux", "linux-firmware", "networkmanager", "grub", "sudo"]
+    if uefi:
+        pkgs.append("efibootmgr")
+    if p.get("ubuntu_ssh_install", True):
+        pkgs.append("openssh")
+    for pkg in p.get("packages", []):
+        mapped = "docker" if pkg == "docker.io" else pkg
+        if mapped not in pkgs:
+            pkgs.append(mapped)
+    keys = [ln.strip() for ln in p.get("ubuntu_ssh_keys", "").splitlines() if ln.strip()]
+    first_boot = (p.get("ubuntu_first_boot") or "").strip()
+    if p.get("ubuntu_network_mode") == "static":
+        iface = ipaddress.ip_interface(p["ubuntu_static_address"])
+        dns = ";".join(x.strip() for x in p["ubuntu_dns"].split(",") if x.strip())
+        nm_lines = [
+            "cat > /mnt/etc/NetworkManager/system-connections/pxehub.nmconnection <<'NMEOF'",
+            "[connection]",
+            "id=pxehub",
+            "type=ethernet",
+            f"interface-name={p['ubuntu_network_interface']}",
+            "[ipv4]",
+            "method=manual",
+            f"address1={iface.ip}/{iface.network.prefixlen},{p['ubuntu_gateway']}",
+            f"dns={dns};",
+            "[ipv6]",
+            "method=" + ("disabled" if p.get("ubuntu_disable_ipv6") else "auto"),
+            "NMEOF",
+            "chmod 600 /mnt/etc/NetworkManager/system-connections/pxehub.nmconnection",
+        ]
+    elif p.get("ubuntu_disable_ipv6"):
+        nm_lines = [
+            "mkdir -p /mnt/etc/sysctl.d",
+            "printf 'net.ipv6.conf.all.disable_ipv6=1\\nnet.ipv6.conf.default.disable_ipv6=1\\n' > /mnt/etc/sysctl.d/99-pxehub-noipv6.conf",
+        ]
+    else:
+        nm_lines = []
+
+    part_block = [
+        f"wipefs -af {_sh_single_quote(disk)}",
+        "PART_PREFIX=\"\"",
+        f"case {_sh_single_quote(disk)} in *nvme*|*mmcblk*) PART_PREFIX=\"p\" ;; esac",
+    ]
+    if uefi:
+        efi_mb = size(p, "efi_mb", 512)
+        part_block += [
+            f"sgdisk -Z {_sh_single_quote(disk)}",
+            f"sgdisk -n 1:0:+{efi_mb}M -t 1:ef00 -n 2:0:0 -t 2:8300 {_sh_single_quote(disk)}",
+            f"partprobe {_sh_single_quote(disk)} && sleep 2",
+            f"EFI_PART={_sh_single_quote(disk)}${{PART_PREFIX}}1",
+            f"ROOT_PART={_sh_single_quote(disk)}${{PART_PREFIX}}2",
+            "mkfs.fat -F32 \"$EFI_PART\"",
+            "mkfs.ext4 -F \"$ROOT_PART\"",
+            "mount \"$ROOT_PART\" /mnt",
+            "mount --mkdir \"$EFI_PART\" /mnt/boot",
+        ]
+    else:
+        part_block += [
+            f"printf 'label: dos\\n,,83,*\\n' | sfdisk {_sh_single_quote(disk)}",
+            f"partprobe {_sh_single_quote(disk)} && sleep 2",
+            f"ROOT_PART={_sh_single_quote(disk)}${{PART_PREFIX}}1",
+            "mkfs.ext4 -F \"$ROOT_PART\"",
+            "mount \"$ROOT_PART\" /mnt",
+        ]
+
+    lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        'PXE_REPORT_BASE="__PXE_REPORT_BASE__"',
+        'report() { [ -n "$PXE_REPORT_BASE" ] && curl -fsS -m 10 -X POST "$PXE_REPORT_BASE/$1" >/dev/null 2>&1 || true; }',
+        "trap 'report failed' ERR",
+        "report installing",
+        "systemctl stop reflector.service >/dev/null 2>&1 || true",
+        f"echo 'Server = {mirror_url}/$repo/os/$arch' > /etc/pacman.d/mirrorlist",
+        *part_block,
+        f"pacstrap -K /mnt {' '.join(pkgs)}",
+        "genfstab -U /mnt >> /mnt/etc/fstab",
+        f"ln -sf /usr/share/zoneinfo/{tz} /mnt/etc/localtime",
+        "arch-chroot /mnt hwclock --systohc",
+        f"sed -i '/^{re.escape(locale)}/s/^#//' /mnt/etc/locale.gen || true",
+        f"grep -q '^{re.escape(locale)}' /mnt/etc/locale.gen || echo '{locale} UTF-8' >> /mnt/etc/locale.gen",
+        "arch-chroot /mnt locale-gen",
+        f"echo 'LANG={locale}' > /mnt/etc/locale.conf",
+        f"echo {_sh_single_quote(p['hostname'])} > /mnt/etc/hostname",
+        f"arch-chroot /mnt useradd -m -G wheel -s /bin/bash {_sh_single_quote(p['username'])}",
+        f"printf '%s:%s\\n' {_sh_single_quote(p['username'])} {_sh_single_quote(p['password_hash'])} | arch-chroot /mnt chpasswd -e",
+        "echo '%wheel ALL=(ALL:ALL) NOPASSWD: ALL' > /mnt/etc/sudoers.d/90-pxehub && chmod 440 /mnt/etc/sudoers.d/90-pxehub",
+    ]
+    if keys:
+        key_payload = "\n".join(keys) + "\n"
+        lines += [
+            f"mkdir -p /mnt/home/{p['username']}/.ssh",
+            f"cat > /mnt/home/{p['username']}/.ssh/authorized_keys <<'KEYEOF'",
+            key_payload.rstrip("\n"),
+            "KEYEOF",
+            f"arch-chroot /mnt chown -R {p['username']}:{p['username']} /home/{p['username']}/.ssh",
+            f"chmod 700 /mnt/home/{p['username']}/.ssh && chmod 600 /mnt/home/{p['username']}/.ssh/authorized_keys",
+        ]
+    lines += nm_lines
+    lines.append("arch-chroot /mnt systemctl enable NetworkManager")
+    if p.get("ubuntu_ssh_install", True):
+        lines.append("arch-chroot /mnt systemctl enable sshd")
+    if uefi:
+        lines.append("arch-chroot /mnt grub-install --target=x86_64-efi --efi-directory=/boot --bootloader-id=GRUB --removable")
+    else:
+        lines.append(f"arch-chroot /mnt grub-install --target=i386-pc {_sh_single_quote(disk)}")
+    lines.append("arch-chroot /mnt grub-mkconfig -o /boot/grub/grub.cfg")
+    if first_boot:
+        lines += [
+            "cat > /mnt/usr/local/sbin/pxehub-firstboot.sh <<'FBEOF'",
+            "#!/usr/bin/env bash",
+            first_boot,
+            "FBEOF",
+            "chmod +x /mnt/usr/local/sbin/pxehub-firstboot.sh",
+            "cat > /mnt/etc/systemd/system/pxehub-firstboot.service <<'UNITEOF'",
+            "[Unit]\nDescription=PxeHub First Boot\nAfter=network-online.target\nWants=network-online.target\n[Service]\nType=oneshot\nExecStart=/usr/local/sbin/pxehub-firstboot.sh\n[Install]\nWantedBy=multi-user.target",
+            "UNITEOF",
+            "arch-chroot /mnt systemctl enable pxehub-firstboot.service",
+        ]
+    lines += [
+        "# PXEHUB_ARCH_FIRSTBOOT",
+        "report installed",
+        "umount -R /mnt",
+        "poweroff" if p.get("ubuntu_shutdown") == "poweroff" else "reboot",
+    ]
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
 def output(p: dict) -> tuple[str, bytes, str]:
     errors = validate(p)
     if errors:
         raise ValueError("；".join(errors))
-    if p["system"] == "ubuntu":
+    system = p["system"]
+    if system == "ubuntu":
         content = render_ubuntu(p)
         return "ubuntu-autoinstall.yaml", content, hashlib.sha256(content).hexdigest()
+    if system == "centos":
+        content = render_kickstart(p)
+        return "centos-ks.cfg", content, hashlib.sha256(content).hexdigest()
+    if system in ("debian", "kali"):
+        content = render_preseed(p)
+        return f"{system}-preseed.cfg", content, hashlib.sha256(content).hexdigest()
+    if system == "arch":
+        content = render_arch_script(p)
+        return "arch-install.sh", content, hashlib.sha256(content).hexdigest()
     content = render_windows(p)
     return "Autounattend.xml", content, hashlib.sha256(content).hexdigest()
 
 
 def download(p: dict) -> tuple[str, bytes, str]:
     name, content, _ = output(p)
-    return name, content, "application/xml; charset=utf-8" if p["system"] != "ubuntu" else "text/yaml; charset=utf-8"
+    if p["system"] == "ubuntu":
+        media = "text/yaml; charset=utf-8"
+    elif p["system"] in WINDOWS_SYSTEMS:
+        media = "application/xml; charset=utf-8"
+    else:
+        media = "text/plain; charset=utf-8"
+    return name, content, media
