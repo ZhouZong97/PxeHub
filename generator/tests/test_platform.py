@@ -792,6 +792,61 @@ class BootScriptTests(unittest.TestCase):
             resumed = platform.init_chunk_upload(req, payload, csrf)
         self.assertEqual(resumed["offset"], 8 * 1024 ** 3)
 
+    def test_ensure_mok_assets_autogenerates_and_patches_initrd(self):
+        import gzip
+        from types import SimpleNamespace
+        def _cpio_entry(name: str, data: bytes, mode: int = 0o100644) -> bytes:
+            name_b = name.encode("utf-8") + b"\x00"
+            hdr = (
+                f"07070100000001{mode:08x}00000000000000000000000100000000"
+                f"{len(data):08x}00000000000000000000000000000000{len(name_b):08x}00000000"
+            ).encode("ascii")
+            out = hdr + name_b
+            out += b"\x00" * ((-len(out)) & 3)
+            out += data
+            out += b"\x00" * ((-len(out)) & 3)
+            return out
+
+        src_dir = Path(self.tmp.name) / "bootfiles-src"
+        src_dir.mkdir(parents=True, exist_ok=True)
+        (src_dir / "ipxe.efi").write_bytes(b"dummy-efi")
+        raw_cpio = (
+            _cpio_entry("init", b"#!/bin/sh\necho ok\n", mode=0o100755)
+            + _cpio_entry("ppp-mok.der", b"OLD-DER-BYTES")
+            + _cpio_entry("TRAILER!!!", b"", mode=0)
+        )
+        (src_dir / "mok-enroll.initrd").write_bytes(gzip.compress(raw_cpio))
+
+        orig_run = subprocess.run
+        def _selective_run(cmd, *a, **kw):
+            if cmd and cmd[0] == "sbsign":
+                Path(cmd[cmd.index("--output") + 1]).write_bytes(b"SIGNED-IPXE")
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            return orig_run(cmd, *a, **kw)
+
+        with patch("shutil.which", return_value="/usr/bin/sbsign"), \
+             patch("subprocess.run", side_effect=_selective_run):
+            platform._ensure_mok_assets(bootfiles_src=src_dir)
+            key_path = platform._mok_key_path()
+            der_path = platform._mok_der_path()
+            pub = platform._mok_public_dir()
+            self.assertTrue(key_path.is_file())
+            self.assertEqual(key_path.stat().st_mode & 0o777, 0o600)
+            self.assertFalse((pub / "ppp-mok.key").exists())
+            self.assertEqual((pub / "ipxe-signed.efi").read_bytes(), b"SIGNED-IPXE")
+            self.assertEqual((pub / "ppp-mok.der").read_bytes(), der_path.read_bytes())
+
+            # Patched initrd must carry new ppp-mok.der and preserve /init
+            decompressed = gzip.decompress((pub / "mok-enroll.initrd").read_bytes())
+            self.assertIn(b"#!/bin/sh\necho ok\n", decompressed)
+            self.assertIn(der_path.read_bytes(), decompressed)
+            self.assertNotIn(b"OLD-DER-BYTES", decompressed)
+
+            # Second startup reuses the same key without regenerating
+            first_key = key_path.read_bytes()
+            platform._ensure_mok_assets(bootfiles_src=src_dir)
+            self.assertEqual(key_path.read_bytes(), first_key)
+
 
 if __name__ == "__main__":
     unittest.main()

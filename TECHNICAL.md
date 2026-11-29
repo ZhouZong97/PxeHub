@@ -67,10 +67,10 @@ PxeHub 通过单份 [compose.yaml](compose.yaml) 编排 **5 个容器**：
 3. **PXE 启动密码（UEFI）**：管理员设置密码时同步生成 PBKDF2-SHA512 哈希（`pxe_auth.grub_hash`），写入 GRUB `superusers` / `password_pbkdf2` 保护菜单项，同时保留本地硬盘 `--unrestricted` 引导。
 4. **Ubuntu 项**：直接由 GRUB 加载 Canonical 官方签名 `vmlinuz` + `initrd`，全程无需导入 MOK。
 5. **非 Ubuntu Linux 项（CentOS 9 / UOS Server / Debian / Kali / Arch / Deepin）**：
-   - 镜像导入阶段由 `generator` 容器使用宿主机隔离挂载的 `/mok/ppp-mok.key` + `/mok/ppp-mok.crt`（`sbsign`）为 `vmlinuz` 附加 PxeHub MOK 签名（私钥不进入 `/data/platform`、`files`、`smb` 或 `nfs` 容器）。
-   - GRUB 菜单通过 `if linux ...; then ... else ... fi` 实现**免 U 盘 MOK 自动兜底**：若目标机尚未导入 MOK 导致 `linux` 验签失败，自动引导 `mok-vmlinuz` + `mok-enroll.initrd` 写入 `ppp-mok.der` 并重启进入 `mmx64.efi` 蓝屏确认一次（默认确认密码 `12345678`）。
+   - `generator` 首次启动调用 `_ensure_mok_assets()`，若 `/data/mok/ppp-mok.key` 不存在则自动生成本机专属 2048 位 MOK 私钥（`0600`）与 X.509 证书，使用 `sbsign` 从 `/bootfiles-src/ipxe.efi` 签出 `/data/platform/mok/ipxe-signed.efi`，并将新 `ppp-mok.der` 热替换进 `/data/platform/mok/mok-enroll.initrd`（仅私钥保留在 `/data/mok/`，不进入 `/data/platform/`、`files`、`smb` 或 `nfs` 容器）。
+   - 镜像导入阶段由 `generator` 使用 `/data/mok/ppp-mok.key` 为非 Ubuntu Linux `vmlinuz` 附加 MOK 签名；GRUB 菜单通过 `if linux ...; then ... else ... fi` 实现**免 U 盘 MOK 自动兜底**，未注册设备自动从 `/files/mok/mok-enroll.initrd` 拉起一次性导入并重启进入 `mmx64.efi` 确认（默认确认密码 `12345678`）。
 6. **Windows 项**：
-   - 将目标菜单项持久化到 SQLite `pxe_pending_targets`（TTL 180s），随后链式加载 MOK 签名 `ipxe-signed.efi`（未注册 MOK 时同样自动触发上述免 U 盘注册流程）。
+   - 将目标菜单项持久化到 SQLite `pxe_pending_targets`（TTL 180s），随后链式加载签名 `/files/mok/ipxe-signed.efi`（未注册 MOK 时同样自动触发上述免 U 盘注册流程）。
    - `ipxe-signed.efi` 启动后跳过重复菜单，使用微软签名 `wimboot v2.9.0` 高速 HTTP 挂载 `boot.wim`、`BCD`、`boot.sdi` 及动态注入脚本。
 
 ### 多发行版引导细节
@@ -134,7 +134,7 @@ PxeHub 通过单份 [compose.yaml](compose.yaml) 编排 **5 个容器**：
 - SQLite 启用 `WAL` + `busy_timeout=5000`，Fernet (`secret.key` `0600`) 加密方案与存储凭据，每日在线导出保留 7 天备份至 `generator/data/backups/`。
 - 仓库 [`.gitignore`](.gitignore) 明确排除 `.env`、`generator/data/`、`storage/` 与 `pxe/mok/*.key`，MOK 签名私钥不会进入版本库或下载容器。
 
-### 自动化测试套件（55 项）
+### 自动化测试套件（57 项）
 - `generator/tests/test_renderers.py`：Ubuntu Autoinstall Schema、CentOS 9 Kickstart、Debian/Kali Preseed（含 HTTPS 与 `kali-rolling`）、Arch 脚本、Windows XML/分区/Base64 密码与命名校验。
 - `generator/tests/test_platform.py`：多发行版与 WinPE/Windows 镜像导入识别与联动删除、MOK 签名与 GRUB 免 U 盘兜底菜单、三端白名单同步与 1h 残留清理、外部存储池、驱动分类与合并、`iPXE`/`GRUB`/`Kickstart` 脚本与回调校验。
 - `generator/tests/test_artifacts_lint.py`：版本号与 `/healthz` 检查、批处理规范/USB 防护静态检查、XML 259 字符合规矩阵、加密存储/备份/分片续传与 PXE 菜单排序隐藏测试。

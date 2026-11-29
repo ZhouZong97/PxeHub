@@ -23,8 +23,7 @@ services:
       - ./storage:/data/platform/pools:rshared
       - /:/host-root:rslave
       - /sys/class/net/${PXE_INTERFACE:-lo}:/host-net:ro
-      - ./pxe/mok/ppp-mok.key:/mok/ppp-mok.key:ro
-      - ./pxe/boot/ppp-mok.crt:/mok/ppp-mok.crt:ro
+      - ./pxe/boot:/bootfiles-src:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/healthz', timeout=3).read()"]
       interval: 30s

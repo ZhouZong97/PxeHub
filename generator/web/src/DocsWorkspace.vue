@@ -113,8 +113,8 @@ defineProps({ section: { type: String, required: true } })
         </a-alert>
         <h3>Ubuntu（零配置直接启动）</h3>
         <p>选择 Ubuntu <code>[Original ISO]</code> 或 UEFI <code>[Auto]</code> 时，由 <code>shimx64.efi → grubx64.efi → Canonical 签名内核</code> 直接通过安全启动校验，<strong>无需导入任何证书</strong>。</p>
-        <h3>Windows 与其他 Linux 发行版（每台设备仅首次免 U 盘注册 1 次 MOK）</h3>
-        <p>在 UEFI 安全启动下，Windows（<code>ipxe-signed.efi</code>）以及非 Ubuntu Linux 发行版（CentOS 9 / Debian / Kali / Arch / Deepin / UOS 的 MOK 签名内核）在首次引导时，若目标机尚未信任 PxeHub 证书，系统会自动拉起内置免 U 盘网络注册器并在 5 秒后重启进入蓝色 <strong>Perform MOK management</strong> 界面，按顺序确认一次即可：</p>
+        <h3>Windows 与其他 Linux 发行版（启动自动生成本机 MOK，每台设备仅首次注册 1 次）</h3>
+        <p>服务端首次启动会自动生成本机专属 MOK 密钥并完成相关签名；在 UEFI 安全启动下，Windows（<code>ipxe-signed.efi</code>）以及非 Ubuntu Linux 发行版（CentOS 9 / Debian / Kali / Arch / Deepin / UOS 的 MOK 签名内核）首次引导时，若目标机尚未信任本平台证书，系统会自动拉起内置免 U 盘网络注册器并在 5 秒后重启进入蓝色 <strong>Perform MOK management</strong> 界面，按顺序确认一次即可：</p>
         <ol>
           <li>选择 <strong>Enroll MOK</strong> → <strong>Continue</strong> → <strong>Yes</strong></li>
           <li>输入一次性确认密码（预编译镜像固定为 <code>12345678</code>，请使用主键盘区上方数字键；如需修改请按 <code>TECHNICAL.md</code> 重建 MOK initrd）</li>

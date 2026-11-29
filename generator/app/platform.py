@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import gzip
 import hashlib
 import hmac
 import io
@@ -39,8 +40,7 @@ ACCESS_DIR = DATA / ".access"
 POOLS = DATA / "pools"
 WIM_SHARE = DATA / "wim-share"
 HOST_ROOT = Path("/host-root")
-MOK_KEY = Path("/mok/ppp-mok.key")
-MOK_CERT = Path("/mok/ppp-mok.crt")
+BOOTFILES_SRC = Path(os.environ.get("PXE_BOOTFILES_SRC", "/bootfiles-src"))
 CONTROL = DATA / "pxe-control"
 STATUS = DATA / "pxe-status"
 CHUNK_MAX_AGE_SECONDS = 3600
@@ -150,6 +150,8 @@ def init() -> None:
     _sync_access_whitelist()
     _cleanup_stale_chunk_uploads()
     _purge_expired_logs()
+    if BOOTFILES_SRC.is_dir():
+        _ensure_mok_assets()
     try:
         store.backup_db()
     except Exception:
@@ -1127,14 +1129,159 @@ def _extract_winpe(iso: Path, target: Path, sha: str) -> str | None:
     return None
 
 
+def _mok_dir() -> Path:
+    return DATA.parent / "mok"
+
+
+def _mok_key_path() -> Path:
+    return _mok_dir() / "ppp-mok.key"
+
+
+def _mok_cert_path() -> Path:
+    return _mok_dir() / "ppp-mok.crt"
+
+
+def _mok_der_path() -> Path:
+    return _mok_dir() / "ppp-mok.der"
+
+
+def _mok_public_dir() -> Path:
+    return DATA / "mok"
+
+
+def _rebuild_mok_initrd(base_initrd: Path, der_bytes: bytes, dest: Path) -> None:
+    """Replace /ppp-mok.der inside a gzipped SVR4 newc cpio initrd without external tools."""
+    raw = gzip.decompress(base_initrd.read_bytes())
+    out = bytearray()
+    pos = 0
+    replaced = False
+    while pos + 110 <= len(raw) and raw[pos:pos + 6] == b"070701":
+        namesize = int(raw[pos + 94:pos + 102], 16)
+        filesize = int(raw[pos + 54:pos + 62], 16)
+        name_bytes = raw[pos + 110:pos + 110 + namesize]
+        name = name_bytes.rstrip(b"\x00").decode("utf-8", errors="ignore")
+        name_end = (pos + 110 + namesize + 3) & ~3
+        data_end = (name_end + filesize + 3) & ~3
+        if name.lstrip("./") == "ppp-mok.der":
+            header = bytearray(raw[pos:pos + 110])
+            header[54:62] = f"{len(der_bytes):08x}".encode("ascii")
+            out.extend(header)
+            out.extend(raw[pos + 110:name_end])
+            out.extend(der_bytes)
+            pad = (-len(der_bytes)) & 3
+            if pad:
+                out.extend(b"\x00" * pad)
+            replaced = True
+        else:
+            out.extend(raw[pos:data_end])
+        pos = data_end
+        if name == "TRAILER!!!":
+            break
+    if not replaced:
+        raise ValueError("base mok-enroll.initrd 缺少 ppp-mok.der")
+    rem = len(out) % 512
+    if rem:
+        out.extend(b"\x00" * (512 - rem))
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f".{dest.name}.{secrets.token_hex(4)}.tmp")
+    try:
+        tmp.write_bytes(gzip.compress(bytes(out), compresslevel=6))
+        tmp.replace(dest)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _ensure_mok_assets(bootfiles_src: Path | None = None) -> None:
+    """Auto-generate per-host MOK key/cert on first startup and publish signed UEFI boot assets."""
+    src_dir = bootfiles_src or BOOTFILES_SRC
+    mok_dir = _mok_dir()
+    mok_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(mok_dir, 0o700)
+    except OSError:
+        pass
+    key = _mok_key_path()
+    cert = _mok_cert_path()
+    der = _mok_der_path()
+    if not (key.is_file() and cert.is_file()):
+        tmp_key = mok_dir / f".ppp-mok.{secrets.token_hex(4)}.key"
+        tmp_cert = mok_dir / f".ppp-mok.{secrets.token_hex(4)}.crt"
+        try:
+            subprocess.run(
+                [
+                    "openssl", "req", "-new", "-x509", "-newkey", "rsa:2048",
+                    "-nodes", "-days", "3650", "-subj", "/CN=PxeHub MOK/",
+                    "-keyout", str(tmp_key), "-out", str(tmp_cert),
+                ],
+                check=True, capture_output=True, text=True, timeout=60,
+            )
+            os.chmod(tmp_key, 0o600)
+            tmp_key.replace(key)
+            tmp_cert.replace(cert)
+            der.unlink(missing_ok=True)
+        finally:
+            tmp_key.unlink(missing_ok=True)
+            tmp_cert.unlink(missing_ok=True)
+    else:
+        try:
+            os.chmod(key, 0o600)
+        except OSError:
+            pass
+    if not der.is_file() or der.stat().st_mtime < cert.stat().st_mtime:
+        tmp_der = mok_dir / f".ppp-mok.{secrets.token_hex(4)}.der"
+        try:
+            subprocess.run(
+                ["openssl", "x509", "-in", str(cert), "-outform", "DER", "-out", str(tmp_der)],
+                check=True, capture_output=True, text=True, timeout=30,
+            )
+            tmp_der.replace(der)
+        finally:
+            tmp_der.unlink(missing_ok=True)
+
+    cert_sha = hashlib.sha256(cert.read_bytes()).hexdigest()
+    pub = _mok_public_dir()
+    pub.mkdir(parents=True, exist_ok=True)
+    stamp = pub / ".cert.sha256"
+    signed_ipxe = pub / "ipxe-signed.efi"
+    enroll_initrd = pub / "mok-enroll.initrd"
+    if (
+        stamp.is_file()
+        and stamp.read_text().strip() == cert_sha
+        and (pub / "ppp-mok.crt").is_file()
+        and (pub / "ppp-mok.der").is_file()
+        and (not (src_dir / "ipxe.efi").is_file() or signed_ipxe.is_file())
+        and (not (src_dir / "mok-enroll.initrd").is_file() or enroll_initrd.is_file())
+    ):
+        return
+    shutil.copy2(cert, pub / "ppp-mok.crt")
+    shutil.copy2(der, pub / "ppp-mok.der")
+    if (src_dir / "ipxe.efi").is_file() and shutil.which("sbsign"):
+        tmp_efi = pub / f".ipxe-signed.{secrets.token_hex(4)}.efi"
+        try:
+            res = subprocess.run(
+                ["sbsign", "--key", str(key), "--cert", str(cert), "--output", str(tmp_efi), str(src_dir / "ipxe.efi")],
+                capture_output=True, text=True, timeout=60,
+            )
+            if res.returncode == 0 and tmp_efi.is_file():
+                tmp_efi.replace(signed_ipxe)
+        finally:
+            tmp_efi.unlink(missing_ok=True)
+    if (src_dir / "mok-enroll.initrd").is_file():
+        _rebuild_mok_initrd(src_dir / "mok-enroll.initrd", der.read_bytes(), enroll_initrd)
+    stamp.write_text(cert_sha + "\n")
+
+
 def _sign_kernel_mok(vmlinuz: Path) -> bool:
     """Sign non-Ubuntu Linux kernel with PxeHub MOK key for UEFI Secure Boot."""
-    if not (vmlinuz.is_file() and MOK_KEY.is_file() and MOK_CERT.is_file() and shutil.which("sbsign")):
+    mok_key, mok_cert = _mok_key_path(), _mok_cert_path()
+    if not (mok_key.is_file() and mok_cert.is_file()) and BOOTFILES_SRC.is_dir():
+        _ensure_mok_assets()
+    if not (vmlinuz.is_file() and mok_key.is_file() and mok_cert.is_file() and shutil.which("sbsign")):
         return False
     signed = vmlinuz.with_name(f".{vmlinuz.name}.{secrets.token_hex(4)}.signed")
     try:
         res = subprocess.run(
-            ["sbsign", "--key", str(MOK_KEY), "--cert", str(MOK_CERT), "--output", str(signed), str(vmlinuz)],
+            ["sbsign", "--key", str(mok_key), "--cert", str(mok_cert), "--output", str(signed), str(vmlinuz)],
             capture_output=True, text=True, timeout=60,
         )
         if res.returncode == 0 and signed.is_file():
@@ -3130,6 +3277,21 @@ def _grub_label(value: str) -> str:
     return _ipxe_label(value).replace('"', "").replace("'", "")
 
 
+def _mok_boot_urls(files_hp: str) -> tuple[str, str]:
+    pub = _mok_public_dir()
+    ipxe_url = (
+        f"(http,{files_hp})/files/mok/ipxe-signed.efi"
+        if (pub / "ipxe-signed.efi").is_file()
+        else f"(http,{files_hp})/bootfiles/ipxe-signed.efi"
+    )
+    initrd_url = (
+        f"(http,{files_hp})/files/mok/mok-enroll.initrd"
+        if (pub / "mok-enroll.initrd").is_file()
+        else f"(http,{files_hp})/bootfiles/mok-enroll.initrd"
+    )
+    return ipxe_url, initrd_url
+
+
 def _grub_linux_boot_lines(files_hp: str, kernel_path: str, initrd_path: str, args: str,
                            label: str, *, require_mok: bool) -> list[str]:
     if not require_mok:
@@ -3140,6 +3302,7 @@ def _grub_linux_boot_lines(files_hp: str, kernel_path: str, initrd_path: str, ar
             f"initrd (http,{files_hp})/files/{initrd_path}",
             "boot",
         ]
+    _, enroll_initrd_url = _mok_boot_urls(files_hp)
     return [
         f'echo "Loading MOK-signed {label} (UEFI Secure Boot)..."',
         f"if linux (http,{files_hp})/files/{kernel_path} {args}; then",
@@ -3150,7 +3313,7 @@ def _grub_linux_boot_lines(files_hp: str, kernel_path: str, initrd_path: str, ar
         '  echo "PxeHub Secure Boot MOK key is not enrolled on this machine yet."',
         '  echo "Launching one-time MOK key enrollment helper (password: 12345678)..."',
         f"  linux (http,{files_hp})/bootfiles/mok-vmlinuz console=tty0 quiet",
-        f"  initrd (http,{files_hp})/bootfiles/mok-enroll.initrd",
+        f"  initrd {enroll_initrd_url}",
         "  boot",
         "fi",
     ]
@@ -3225,11 +3388,12 @@ def grub_menu(request: Request, mac: str):
                 "}",
             ]
         elif kind == "system_mok":
+            _, enroll_initrd_url = _mok_boot_urls(files_hp)
             lines += [
                 f'menuentry "{label}" {{',
                 '  echo "Loading PxeHub Secure Boot MOK Enrollment Helper..."',
                 f"  linux (http,{files_hp})/bootfiles/mok-vmlinuz console=tty0 quiet",
-                f"  initrd (http,{files_hp})/bootfiles/mok-enroll.initrd",
+                f"  initrd {enroll_initrd_url}",
                 "}",
             ]
     return PlainTextResponse("\n".join(lines) + "\n", headers={"Cache-Control": "no-store", "Connection": "close"})
@@ -3270,15 +3434,16 @@ def grub_ubuntu_profile(request: Request, mac: str, profile_id: int):
 
 def _grub_ipxe_or_enroll_script(files_hp: str) -> PlainTextResponse:
     """Chainload MOK-signed iPXE (for HTTP wimboot under UEFI Secure Boot), or auto-launch one-time MOK enrollment."""
+    ipxe_url, enroll_initrd_url = _mok_boot_urls(files_hp)
     return PlainTextResponse("\n".join([
         'echo "Loading MOK-signed iPXE for Windows UEFI Secure Boot..."',
-        f"if chainloader (http,{files_hp})/bootfiles/ipxe-signed.efi; then",
+        f"if chainloader {ipxe_url}; then",
         "  boot",
         "else",
         '  echo "PPP Secure Boot MOK key is not enrolled on this machine yet."',
         '  echo "Launching one-time MOK key enrollment helper (password: 12345678)..."',
         f"  linux (http,{files_hp})/bootfiles/mok-vmlinuz console=tty0 quiet",
-        f"  initrd (http,{files_hp})/bootfiles/mok-enroll.initrd",
+        f"  initrd {enroll_initrd_url}",
         "  boot",
         "fi",
     ]) + "\n", headers={"Cache-Control": "no-store", "Connection": "close"})

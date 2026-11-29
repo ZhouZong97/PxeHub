@@ -42,33 +42,14 @@
 
 ## UEFI Secure Boot（安全启动）密钥使用方式
 
-为保证安全，仓库 `pxe/boot/` 仅内置预编译引导文件与测试公钥，**不包含签名私钥 `pxe/mok/ppp-mok.key`**。部署与目标机引导流程如下：
+**启动即用，无需手动生成密钥**：首次 `docker compose up -d` 启动时，后端会在宿主机持久化目录 `generator/data/mok/` 自动生成一套**本机专属** MOK 公私钥（`ppp-mok.key` 仅留在私有目录并只读用于后端签名，不进 Git 仓库，也不暴露给 HTTP/SMB/NFS 容器），并自动签发 `ipxe-signed.efi`、打包免 U 盘注册工具 `mok-enroll.initrd` 及签名后续导入的非 Ubuntu Linux 内核（重启持久复用）。
 
-### 1. 服务器端准备 MOK 私钥与证书
-
-- **快速开箱（仅用于内部测试环境）**：首次启动前在宿主机生成自签 MOK 密钥供 `generator` 导入非 Ubuntu 内核签名使用（注意：自建私钥无法与仓库预置 `mok-enroll.initrd` 公钥对应，若需使用免 U 盘自动注册工具或重签 `ipxe-signed.efi`，请按下方完整替换步骤执行）：
-
-```bash
-mkdir -p pxe/mok && chmod 700 pxe/mok
-openssl req -new -x509 -newkey rsa:2048 -nodes -days 3650 \
-  -subj "/CN=PxeHub MOK/" \
-  -keyout pxe/mok/ppp-mok.key -out pxe/boot/ppp-mok.crt
-chmod 600 pxe/mok/ppp-mok.key
-openssl x509 -in pxe/boot/ppp-mok.crt -outform DER -out pxe/boot/ppp-mok.der
-# 重签 UEFI Windows 引导用 iPXE（宿主机需安装 sbsigntool）
-sbsign --key pxe/mok/ppp-mok.key --cert pxe/boot/ppp-mok.crt \
-  --output pxe/boot/ipxe-signed.efi pxe/boot/ipxe.efi
-```
-
-> `compose.yaml` 会将 `./pxe/mok/ppp-mok.key` 与 `./pxe/boot/ppp-mok.crt` 仅以只读方式挂载进 `generator` 容器（HTTP/SMB/NFS 容器均不可见）；之后通过 Web 上传非 Ubuntu Linux ISO 时，后台会自动调用 `sbsign` 为内核签名。若需连同 `pxe/boot/mok-enroll.initrd` 一并替换为自有证书，请将 `ppp-mok.der` 重新打包进 initrd（细节见 [TECHNICAL.md](TECHNICAL.md)）。
-
-### 2. 目标机首次引导注册（每台开启 Secure Boot 的机器仅 1 次）
-
-- **Ubuntu**：使用 Canonical 官方签名链路，**免注册 MOK 直接启动**。
-- **Windows 与其他 Linux**：首次引导时若目标机尚未导入该证书，GRUB 会自动拉起免 U 盘注册工具并在 5 秒后重启进入蓝色 **Perform MOK management** 界面：
+目标机开启 Secure Boot 首次引导时：
+- **Ubuntu**：走 Canonical 官方签名链路，**免导入证书直接启动**。
+- **Windows 与其他 Linux**：首次引导自动弹出免 U 盘注册工具并在 5 秒后重启进入蓝色 **Perform MOK management** 界面：
   1. 依次选择 **Enroll MOK → Continue → Yes**；
-  2. 输入一次性确认密码（预编译 `mok-enroll.initrd` 默认密码为 `12345678`，请用主键盘上方数字键）；
-  3. 选择 **Reboot** 重启后即永久生效（后续装机无需再次导入；如自建了新证书且未重打包 `mok-enroll.initrd`，也可从 EFI Shell / 系统内用 `mokutil --import` 导入 `ppp-mok.der`）。
+  2. 输入一次性确认密码 **`12345678`**（请使用主键盘上方数字键）；
+  3. 选择 **Reboot** 重启后该主机永久信任本平台签名，后续无需再次导入。
 
 ---
 
