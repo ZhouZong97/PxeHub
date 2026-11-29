@@ -4,7 +4,21 @@
 
 ---
 
-## 1. 系统架构与容器编排
+## 1. 技术栈与容器编排
+
+### 技术栈
+
+| 层级 | 技术选型 | 说明 |
+|---|---|---|
+| **前端控制台** | Vue 3 · Vite 6 · Arco Design Vue · ECharts 5 | 单页应用，内置白天/黑夜液态玻璃主题、网卡实时流量折线图、原生拖拽排序 |
+| **后端服务** | Python 3.12 · FastAPI · Uvicorn · Pydantic v2 | REST API、20 GiB 分片断点续传、动态 iPXE/GRUB 引导脚本与无人值守配置渲染 |
+| **持久化与安全** | SQLite (WAL 模式) · Argon2 · Cryptography (Fernet) | 管理员认证、方案密码与快照加密存储、每日自动在线备份、系统审计日志 |
+| **网络引导层** | dnsmasq (ProxyDHCP/TFTP) · iPXE · shimx64 · GRUB 2 · wimboot v2.9.0 | 不接管现有局域网 DHCP；支持 BIOS/UEFI 双栈、UEFI Secure Boot 与免 U 盘 MOK 注册 |
+| **文件与共享层** | Nginx 1.27 · Samba 4 (SMB2/3) · NFS-Ganesha (NFSv3/v4) · 7-Zip · xorriso · wimlib · sbsigntool | HTTP Range 大文件分发、只读 WIM/ISO 共享、Deepin/UOS/Debian Live 只读 NFS 根挂载、MOK 内核自动签名 |
+| **WinPE 工具** | MinGW-w64 自编译 `pppfetch.exe` | 轻量原生 WinPE HTTP 客户端，负责下载 WIM/驱动/脚本与状态日志回传 |
+| **部署方式** | Docker Compose（5 容器） | `generator`、`files`、`smb`、`nfs`、`proxydhcp` 一键构建与启停 |
+
+### 系统架构与容器编排
 
 PxeHub 通过单份 [compose.yaml](compose.yaml) 编排 **5 个容器**：
 
